@@ -10,6 +10,7 @@ import {
   type Timeframe,
   type Trade,
 } from "../tradeData";
+import { isChartImageStorageWithinLimit } from "../chartImageStorage";
 
 interface TradeFormProps {
   userId: string;
@@ -18,7 +19,7 @@ interface TradeFormProps {
   hiddenMethods: string[];
   onRemoveMethodOption: (method: string) => void;
   onRestoreMethodOptions: (methods: string[]) => void;
-  onAddTrade: (trade: Trade) => void;
+  onAddTrade: (trade: Trade) => Promise<void>;
   onBack: () => void;
   editTrade?: Trade;
 }
@@ -221,6 +222,11 @@ function TradeForm({
       setSaving(false);
       return;
     }
+    if (!isChartImageStorageWithinLimit(chartImages)) {
+      alert("チャート画像の合計データ量が上限（22 MiB）を超えています。画像の枚数を減らすか、画質を下げてください。");
+      setSaving(false);
+      return;
+    }
     if (chartImagesLoading) {
       alert("画像の読み込みが終わってから保存してください。");
       setSaving(false);
@@ -253,7 +259,13 @@ function TradeForm({
       id: editTrade?.id ?? createdTrade.id,
     };
 
-    onAddTrade(newTrade);
+    try {
+      await onAddTrade(newTrade);
+    } catch (error) {
+      alert(error instanceof Error ? error.message : "取引データの保存に失敗しました。");
+      setSaving(false);
+      return;
+    }
 
     setSymbol("");
     setSymbolSearch("");
@@ -600,6 +612,9 @@ function TradeForm({
 
         <div className="chart-image-field">
           <label>チャート画像</label>
+          <p className="chart-image-limit-note">
+            保存上限：合計22 MiB・最大5枚。AI画像分析は1枚4 MiB以下・合計15 MiB以下が対象です。保存できても、この上限を超える画像はAI分析に使えません。
+          </p>
 
           <label className="chart-upload-area">
             <input

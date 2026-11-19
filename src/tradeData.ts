@@ -40,6 +40,8 @@ export interface Trade extends Omit<TradeInput, "leverage" | "profitCurrency" | 
   leverage?: number | null;
   profitCurrency?: string;
   conversionRate?: number | null;
+  hasChartImages?: boolean;
+  chartImageLoadFailed?: boolean;
   id: string;
   profit: number;
   pips: number;

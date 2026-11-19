@@ -14,6 +14,8 @@ import TradeForm from "./components/TradeForm";
 import TradeDetail from "./components/TradeDetail";
 import {
   loadTrades,
+  loadTradeChartImages,
+  loadTradeChartImagesForTrades,
   insertTrade,
   updateTrade,
   deleteTrade
@@ -303,6 +305,42 @@ function App() {
         new Date(b.entryTime).getTime() - new Date(a.entryTime).getTime()
     )
     .slice(currentTradePage * tradesPerPage, (currentTradePage + 1) * tradesPerPage);
+  const visibleTradeIdsWithImages = homePage === "trades"
+    ? visibleTrades
+      .filter((trade) => trade.hasChartImages && !trade.chartImages?.length && !trade.chartImage)
+      .map((trade) => trade.id)
+      .join(",")
+    : "";
+
+  useEffect(() => {
+    if (!userId || !visibleTradeIdsWithImages) return;
+    let isActive = true;
+    const tradeIds = visibleTradeIdsWithImages.split(",");
+
+    void loadTradeChartImagesForTrades(tradeIds)
+      .then((imagesByTradeId) => {
+        if (!isActive) return;
+        setTradeList((currentTrades) => currentTrades.map((trade) => {
+          const chartImages = imagesByTradeId[trade.id];
+          return chartImages === undefined
+            ? trade
+            : { ...trade, chartImage: chartImages[0] ?? "", chartImages, hasChartImages: chartImages.length > 0, chartImageLoadFailed: false };
+        }));
+      })
+      .catch((error: unknown) => {
+        console.error("一覧のチャート画像を読み込めませんでした:", error);
+        if (isActive) {
+          const failedIds = new Set(tradeIds);
+          setTradeList((currentTrades) => currentTrades.map((trade) =>
+            failedIds.has(trade.id) ? { ...trade, chartImageLoadFailed: true } : trade,
+          ));
+        }
+      });
+
+    return () => {
+      isActive = false;
+    };
+  }, [userId, visibleTradeIdsWithImages]);
 
   async function handleLogout() {
     const success = await signOut();
@@ -397,6 +435,28 @@ function App() {
     setAiError(null);
   }
 
+  async function selectTrade(trade: Trade) {
+    const requestUserId = userId;
+    if (!requestUserId) return;
+    let images = trade.chartImages ?? (trade.chartImage ? [trade.chartImage] : []);
+    if (images.length === 0 && trade.hasChartImages) {
+      try {
+        images = await loadTradeChartImages(trade.id);
+      } catch {
+        if (currentUserIdRef.current !== requestUserId) return;
+        alert("取引のチャート画像を読み込めませんでした。時間をおいて再度お試しください。");
+        return;
+      }
+    }
+    if (currentUserIdRef.current !== requestUserId) return;
+    setTradeList((currentTrades) => currentTrades.map((currentTrade) =>
+      currentTrade.id === trade.id
+        ? { ...currentTrade, chartImage: images[0] ?? "", chartImages: images, hasChartImages: images.length > 0, chartImageLoadFailed: false }
+        : currentTrade,
+    ));
+    setSelectedTrade({ ...trade, chartImage: images[0] ?? "", chartImages: images, hasChartImages: images.length > 0 });
+  }
+
   return (
     <div>
       {!isLoggedIn ? (
@@ -432,8 +492,7 @@ function App() {
                   const success = await updateTrade(newTrade);
 
                   if (!success) {
-                    alert("取引データの更新に失敗しました。");
-                    return;
+                    throw new Error("取引データの更新に失敗しました。");
                   }
 
                   setTradeList((currentTrades) =>
@@ -869,7 +928,7 @@ function App() {
                         key={trade.id}
                         trade={trade}
                         onDelete={handleDeleteTrade}
-                        onSelect={setSelectedTrade}
+                        onSelect={selectTrade}
                       />
                     ))}
                 </ul>
@@ -934,8 +993,7 @@ function App() {
                   onAddTrade={async (newTrade) => {
                     const success = await insertTrade(newTrade);
                     if (!success) {
-                      alert("取引データの保存に失敗しました。");
-                      return;
+                      throw new Error("取引データの保存に失敗しました。");
                     }
 
                     setTradeList((currentTrades) => [...currentTrades, newTrade]);

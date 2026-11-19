@@ -7,6 +7,8 @@ interface TradeCardProps {
 }
 
 function TradeCard({ trade, onDelete, onSelect }: TradeCardProps) {
+  const chartImages = getTradeChartImages(trade);
+
   return (
     <li className="trade-card">
 
@@ -70,12 +72,16 @@ function TradeCard({ trade, onDelete, onSelect }: TradeCardProps) {
         <p>{trade.reason}</p>
       </div>
 
-      {getTradeChartImages(trade).length > 0 && (
-        <div className="trade-card-image-gallery">
-          {getTradeChartImages(trade).map((image, index) => (
-            <img key={index} className="trade-card-image" src={image} alt={`チャート画像 ${index + 1}`} />
-          ))}
-        </div>
+      {(trade.hasChartImages || getTradeChartImages(trade).length > 0) && (
+        chartImages.length > 0 ? (
+          <div className="trade-card-image-gallery">
+            {chartImages.map((image, index) => (
+              <img key={index} className="trade-card-image" src={image} loading="lazy" alt={`チャート画像 ${index + 1}`} />
+            ))}
+          </div>
+        ) : (
+          <p className="trade-card-chart-note">{trade.chartImageLoadFailed ? "チャート画像を読み込めませんでした" : "チャート画像を読み込み中…"}</p>
+        )
       )}
 
       <div className="trade-card-actions">

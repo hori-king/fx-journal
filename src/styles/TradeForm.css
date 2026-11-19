@@ -484,6 +484,19 @@
   margin-top: 20px;
 }
 
+.chart-image-limit-note {
+  margin: 0;
+  color: #8ca3bd;
+  font-size: 0.85rem;
+  line-height: 1.6;
+}
+
+.trade-card-chart-note {
+  margin: 10px 0 0;
+  color: #8ca3bd;
+  font-size: 0.85rem;
+}
+
 .chart-image-field img {
   display: block;
   width: 100%;

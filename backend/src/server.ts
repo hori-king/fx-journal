@@ -4,6 +4,7 @@ import OpenAI from "openai";
 import "dotenv/config";
 import { AIUsageServiceError, finalizeAIUsage, getAIUsageStatus, runMeteredAIAnalysis, toAIUsageWindow, type AIAnalysisType } from "./aiUsage.js";
 import { ChartImageLoadError, loadOwnedTradeChartImages, type AIChartImage } from "./chartImages.js";
+import { createAnalysisResponseRequest } from "./aiResponseRequest.js";
 import { createProCheckout, createProCustomerPortalSession, handleStripeWebhook, StripeBillingError } from "./stripeBilling.js";
 
 type AuthenticatedRequest = Request & { authUserId?: string; authAccessToken?: string; authEmail?: string };
@@ -292,7 +293,7 @@ async function runAIAnalysis<T>(
           }]
           : prompt;
         const response = await openai.responses.create(
-          { model: "gpt-5.6-luna", input, ...(analysisType === "single" ? { store: false } : {}) },
+          createAnalysisResponseRequest("gpt-5.6-luna", input),
           { timeout: 10 * 60 * 1000 },
         );
         const analysis: unknown = JSON.parse(response.output_text);
