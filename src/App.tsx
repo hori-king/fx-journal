@@ -748,19 +748,19 @@ function App() {
                       {isAiMockModeEnabled() && <p className="ai-mock-notice">開発用モック結果です。OpenAI APIと利用回数には影響しません。</p>}
                       {fullAIUsageWindow && <AIUsagePeriod window={fullAIUsageWindow} />}
                       <div className="ai-section">
-                        <h3>📊 全体分析</h3>
+                        <h3>📊 集計事実</h3>
                         <p>{aiAnalysis.summary}</p>
                       </div>
                       <div className="ai-section">
-                        <h3>💪 良かった特徴</h3>
+                        <h3>💪 観察された良い点</h3>
                         <ul>{aiAnalysis.strengths.map((item, index) => <li key={index}>{item}</li>)}</ul>
                       </div>
                       <div className="ai-section">
-                        <h3>⚠️ 注意点</h3>
+                        <h3>🧭 考察・注意点</h3>
                         <ul>{aiAnalysis.weaknesses.map((item, index) => <li key={index}>{item}</li>)}</ul>
                       </div>
                       <div className="ai-section">
-                        <h3>💡 改善ポイント</h3>
+                        <h3>💡 改善提案</h3>
                         <ul>{aiAnalysis.improvements.map((item, index) => <li key={index}>{item}</li>)}</ul>
                       </div>
                     </div>

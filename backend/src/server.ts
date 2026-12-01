@@ -4,7 +4,8 @@ import OpenAI from "openai";
 import "dotenv/config";
 import { AIUsageServiceError, finalizeAIUsage, getAIUsageStatus, runMeteredAIAnalysis, toAIUsageWindow, type AIAnalysisType } from "./aiUsage.js";
 import { ChartImageLoadError, loadOwnedTradeChartImages, type AIChartImage } from "./chartImages.js";
-import { createAnalysisResponseRequest } from "./aiResponseRequest.js";
+import { createAnalysisResponseRequest, resolveAnalysisModel } from "./aiResponseRequest.js";
+import { createCanonicalFullAnalysisDataset, formatFullAnalysisResponse, type FullAnalysisTrade } from "./fullAnalysis.js";
 import { createProCheckout, createProCustomerPortalSession, handleStripeWebhook, StripeBillingError } from "./stripeBilling.js";
 
 type AuthenticatedRequest = Request & { authUserId?: string; authAccessToken?: string; authEmail?: string };
@@ -207,7 +208,7 @@ function validateFullAnalysisResult(value: unknown): value is {
     && hasOnlyKeys(value, ["summary", "strengths", "weaknesses", "improvements"])
     && isString(value.summary, 5000, false)
     && ["strengths", "weaknesses", "improvements"].every((key) =>
-      Array.isArray(value[key]) && value[key].length <= 30 && value[key].every((item) => isString(item, 1000, false))
+      Array.isArray(value[key]) && value[key].length <= 3 && value[key].every((item) => isString(item, 180, false))
     );
 }
 
@@ -265,6 +266,7 @@ async function runAIAnalysis<T>(
   prompt: string,
   validateResult: (value: unknown) => value is T,
   chartImages: AIChartImage[] = [],
+  formatResult: (value: T) => T = (value) => value,
 ) {
   const userId = req.authUserId;
   if (!userId) {
@@ -293,7 +295,7 @@ async function runAIAnalysis<T>(
           }]
           : prompt;
         const response = await openai.responses.create(
-          createAnalysisResponseRequest("gpt-5.6-luna", input),
+          createAnalysisResponseRequest(resolveAnalysisModel(process.env.OPENAI_MODEL), input),
           { timeout: 10 * 60 * 1000 },
         );
         const analysis: unknown = JSON.parse(response.output_text);
@@ -339,7 +341,7 @@ async function runAIAnalysis<T>(
         });
       }
     });
-    res.json({ analysis: result.analysis, usage: toAIUsageWindow(result.usage) });
+    res.json({ analysis: formatResult(result.analysis), usage: toAIUsageWindow(result.usage) });
   } catch (error) {
     if (completedReservationId) {
       try {
@@ -431,26 +433,22 @@ app.post("/api/ai-analysis", requireAuth, rateLimitByUser, async (req, res) => {
     invalidInput(res);
     return;
   }
+  const canonicalDataset = createCanonicalFullAnalysisDataset(req.body.trades as FullAnalysisTrade[]);
   await runAIAnalysis(req as AuthenticatedRequest, res, "all", "/api/ai-analysis", `
       以下はユーザーのFX取引分析データです。
-      ${JSON.stringify(req.body, null, 2)}
-      データには以下が含まれています。
-      - summary：全体の集計結果
+      ${JSON.stringify(canonicalDataset, null, 2)}
+      summary、directionAnalysis、symbolAnalysis、methodAnalysisは取引明細からプログラムで再計算した集計値です。勝率は小数第1位、RRは小数第2位、損益は通貨の表示桁に丸めています。
+      summaryの集計事実を言い換えたり、勝率・件数・損益・RRなどの数値を繰り返さないでください。数値や損益額を新たに計算・推測しないでください。
       - directionAnalysis：BUY / SELL別の分析
       - symbolAnalysis：銘柄別の分析
       - methodAnalysis：手法別の分析
       - trades：個別の取引データ
-      これらのデータを使って、ユーザーの取引傾向を分析してください。
-      特に以下を確認してください。
-      1. 全体的な取引状況 2. 勝ちやすかった条件 3. 負けが発生した条件
-      4. BUYとSELLの違い 5. 銘柄ごとの特徴 6. 手法ごとの特徴
-      7. RRと結果の関係 8. 保有時間と結果の関係 9. データから確認できる改善ポイント
+      summaryは集計事実としてサーバー側で設定されます。strengthsはデータから直接観察できる良い点、weaknessesは考察・注意点、improvementsは具体的な改善提案に分けてください。
+      同じ説明を繰り返さず、各リストは最大3件、各項目は短い1文にしてください。取引件数が30件未満の場合は強い傾向を断定せず、少数データであることを踏まえてください。相関から因果を断定せず、売買推奨や利益保証をしないでください。
       必ず以下のJSON形式だけで回答してください。
       {"summary":"全体的な取引状況","strengths":["良かった特徴"],"weaknesses":["注意点"],"improvements":["改善ポイント"]}
       JSON以外の文章は出力しないでください。
-      summaryや各分析結果に含まれる数値は基本的にそのまま使用し、存在しない数値を推測しないでください。
-      取引件数が少ない場合はデータ不足と明記し、相関関係だけで因果関係があると断定しないでください。
-      `, validateFullAnalysisResult);
+      `, validateFullAnalysisResult, [], (result) => formatFullAnalysisResponse(result, canonicalDataset));
 });
 
 app.post("/api/ai-analysis-single", requireAuth, rateLimitByUser, async (req, res) => {
