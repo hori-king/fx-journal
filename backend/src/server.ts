@@ -6,6 +6,7 @@ import { AIUsageServiceError, finalizeAIUsage, getAIUsageStatus, runMeteredAIAna
 import { ChartImageLoadError, loadOwnedTradeChartImages, type AIChartImage } from "./chartImages.js";
 import { createAnalysisResponseRequest, resolveAnalysisModel } from "./aiResponseRequest.js";
 import { createCanonicalFullAnalysisDataset, formatFullAnalysisResponse, type FullAnalysisTrade } from "./fullAnalysis.js";
+import { loadProAnalysisForPlan, parseMethodsFromReason, type ProAnalysisTrade } from "./proAnalysis.js";
 import { createProCheckout, createProCustomerPortalSession, handleStripeWebhook, StripeBillingError } from "./stripeBilling.js";
 
 type AuthenticatedRequest = Request & { authUserId?: string; authAccessToken?: string; authEmail?: string };
@@ -24,6 +25,8 @@ const maxTrades = 100;
 const rateLimitWindowMs = readPositiveInteger(process.env.AI_RATE_LIMIT_WINDOW_MS, 10 * 60 * 1000);
 const rateLimitMax = readPositiveInteger(process.env.AI_RATE_LIMIT_MAX, 15);
 const rateLimitBuckets = new Map<string, { count: number; resetAt: number }>();
+const proAnalysisRateLimitMax = 30;
+const proAnalysisRateLimitBuckets = new Map<string, { count: number; resetAt: number }>();
 const supabaseUrl = process.env.SUPABASE_URL?.replace(/\/$/, "");
 const supabasePublishableKey = process.env.SUPABASE_PUBLISHABLE_KEY;
 
@@ -103,12 +106,27 @@ function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunctio
     req.authEmail = typeof user.email === "string" ? user.email : undefined;
     next();
   }).catch(() => {
-    console.error("Supabase token verification failed");
+    console.error("Supabase token verification failed", { stage: "auth_user_verification", status: 503 });
     res.status(503).json({ error: "認証サービスに接続できません。時間をおいて再度お試しください。" });
   });
 }
 
 function rateLimitByUser(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  applyUserRateLimit(req, res, next, rateLimitBuckets, rateLimitMax, "AI分析の利用回数が多すぎます。しばらく待ってから再度お試しください。");
+}
+
+function rateLimitProAnalysis(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  applyUserRateLimit(req, res, next, proAnalysisRateLimitBuckets, proAnalysisRateLimitMax, "分析のリクエストが多すぎます。しばらく待ってから再度お試しください。");
+}
+
+function applyUserRateLimit(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction,
+  buckets: Map<string, { count: number; resetAt: number }>,
+  limit: number,
+  message: string,
+) {
   const userId = req.authUserId;
   if (!userId) {
     res.status(401).json({ error: "Unauthorized" });
@@ -116,20 +134,20 @@ function rateLimitByUser(req: AuthenticatedRequest, res: Response, next: NextFun
   }
 
   const now = Date.now();
-  if (rateLimitBuckets.size > 10_000) {
-    for (const [id, bucket] of rateLimitBuckets) {
-      if (bucket.resetAt <= now) rateLimitBuckets.delete(id);
+  if (buckets.size > 10_000) {
+    for (const [id, bucket] of buckets) {
+      if (bucket.resetAt <= now) buckets.delete(id);
     }
   }
-  const bucket = rateLimitBuckets.get(userId);
+  const bucket = buckets.get(userId);
   if (!bucket || bucket.resetAt <= now) {
-    rateLimitBuckets.set(userId, { count: 1, resetAt: now + rateLimitWindowMs });
+    buckets.set(userId, { count: 1, resetAt: now + rateLimitWindowMs });
     next();
     return;
   }
-  if (bucket.count >= rateLimitMax) {
+  if (bucket.count >= limit) {
     res.setHeader("Retry-After", String(Math.max(1, Math.ceil((bucket.resetAt - now) / 1000))));
-    res.status(429).json({ error: "AI分析の利用回数が多すぎます。しばらく待ってから再度お試しください。" });
+    res.status(429).json({ error: message });
     return;
   }
   bucket.count += 1;
@@ -138,6 +156,21 @@ function rateLimitByUser(req: AuthenticatedRequest, res: Response, next: NextFun
 
 function isObject(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function safeErrorDiagnostics(error: unknown): { errorName: string; code?: string; status?: number } {
+  if (typeof error !== "object" || error === null) return { errorName: "UnknownError" };
+  const record = error as Record<string, unknown>;
+  const errorName = error instanceof Error && /^[A-Za-z][A-Za-z0-9]{0,39}$/.test(error.name)
+    ? error.name
+    : "UnknownError";
+  const code = typeof record.code === "string" && /^[A-Za-z0-9_.-]{1,32}$/.test(record.code)
+    ? record.code
+    : undefined;
+  const candidateStatus = typeof record.status === "number" ? record.status : record.statusCode;
+  const status = typeof candidateStatus === "number" && Number.isInteger(candidateStatus)
+    && candidateStatus >= 100 && candidateStatus <= 599 ? candidateStatus : undefined;
+  return { errorName, ...(code ? { code } : {}), ...(status ? { status } : {}) };
 }
 
 function hasOnlyKeys(value: JsonObject, keys: string[]): boolean {
@@ -189,6 +222,81 @@ function validateFullAnalysis(body: unknown): body is JsonObject & { trades: Jso
 function isCurrencyTotals(value: unknown): value is JsonObject {
   return isObject(value) && Object.keys(value).length <= 20
     && Object.entries(value).every(([currency, amount]) => isString(currency, 8, false) && isFiniteNumber(amount));
+}
+
+class AuthenticatedDataError extends Error {
+  constructor(readonly status: number) {
+    super("Authenticated data request failed");
+    this.name = "AuthenticatedDataError";
+  }
+}
+
+const proAnalysisPageSize = 1000;
+const proAnalysisMaxTrades = 10_000;
+
+async function loadAuthenticatedTradeRows(userId: string, accessToken: string): Promise<JsonObject[]> {
+  if (!supabaseUrl || !supabasePublishableKey) throw new AuthenticatedDataError(503);
+  const rows: JsonObject[] = [];
+
+  for (let offset = 0; offset <= proAnalysisMaxTrades; offset += proAnalysisPageSize) {
+    const query = new URLSearchParams({
+      select: "symbol,direction,profit,profit_currency,result,rr,reason",
+      user_id: `eq.${userId}`,
+      order: "entry_time.asc",
+    });
+    const response = await fetch(`${supabaseUrl}/rest/v1/trades?${query}`, {
+      headers: {
+        apikey: supabasePublishableKey,
+        Authorization: `Bearer ${accessToken}`,
+        "Range-Unit": "items",
+        Range: `${offset}-${offset + proAnalysisPageSize - 1}`,
+      },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok) throw new AuthenticatedDataError(response.status);
+
+    const page: unknown = await response.json();
+    if (!Array.isArray(page) || !page.every(isProAnalysisTradeRow)) throw new AuthenticatedDataError(502);
+    rows.push(...page);
+    if (page.length < proAnalysisPageSize) return rows;
+  }
+
+  throw new AuthenticatedDataError(413);
+}
+
+function isProAnalysisTradeRow(value: unknown): value is JsonObject & {
+  symbol: string;
+  direction: "BUY" | "SELL";
+  profit: number;
+  profit_currency: string | null;
+  result: "WIN" | "LOSS" | "DRAW";
+  rr: number;
+  reason: string | null;
+} {
+  return isObject(value)
+    && isString(value.symbol, 32, false)
+    && (value.direction === "BUY" || value.direction === "SELL")
+    && isFiniteNumber(value.profit)
+    && (value.profit_currency === null || isString(value.profit_currency, 8, false))
+    && (value.result === "WIN" || value.result === "LOSS" || value.result === "DRAW")
+    && isFiniteNumber(value.rr)
+    && (value.reason === null || isString(value.reason, 1000));
+}
+
+function toProAnalysisTrade(row: JsonObject): ProAnalysisTrade {
+  const symbol = row.symbol as string;
+  const profitCurrency = typeof row.profit_currency === "string"
+    ? row.profit_currency
+    : symbol.toUpperCase() === "NIKKEI" ? "JPY" : /^[A-Z]{6}$/.test(symbol) ? symbol.slice(3) : "USD";
+  return {
+    symbol,
+    direction: row.direction as "BUY" | "SELL",
+    profit: row.profit as number,
+    profitCurrency,
+    result: row.result as "WIN" | "LOSS" | "DRAW",
+    rr: row.rr as number,
+    methods: parseMethodsFromReason(typeof row.reason === "string" ? row.reason : ""),
+  };
 }
 
 function validateSingleAnalysis(body: unknown): body is JsonObject & { tradeId: string } {
@@ -337,7 +445,7 @@ async function runAIAnalysis<T>(
     res.once("close", () => {
       if (!responseFinished && completedReservationId) {
         void finalizeAIUsage(completedReservationId, false).catch(() => {
-          console.error("Could not release AI usage after interrupted response", { userId, endpoint });
+          console.error("Could not release AI usage after interrupted response", { endpoint });
         });
       }
     });
@@ -348,7 +456,7 @@ async function runAIAnalysis<T>(
         await finalizeAIUsage(completedReservationId, false);
         completedReservationId = null;
       } catch {
-        console.error("Could not release AI usage reservation", { userId, endpoint });
+        console.error("Could not release AI usage reservation", { endpoint });
       }
     }
 
@@ -358,7 +466,7 @@ async function runAIAnalysis<T>(
       res.status(503).json({ error: "AI利用状況を確認できません。時間をおいて再度お試しください。" });
       return;
     }
-    console.error("AI analysis request failed", { userId, endpoint });
+    console.error("AI analysis request failed", { endpoint, stage: "analysis", ...safeErrorDiagnostics(error) });
     res.status(500).json({ error: "AI分析中にエラーが発生しました" });
   }
 }
@@ -387,6 +495,44 @@ app.get("/api/ai-usage", requireAuth, async (req, res) => {
     }
     console.error("AI usage status request failed", { endpoint: "/api/ai-usage" });
     res.status(500).json({ error: "契約情報を取得できませんでした。" });
+  }
+});
+
+app.get("/api/pro-analysis", requireAuth, rateLimitProAnalysis, async (req, res) => {
+  res.set("Cache-Control", "private, no-store");
+  const authenticated = req as AuthenticatedRequest;
+  if (!authenticated.authUserId || !authenticated.authAccessToken || !supabaseUrl || !supabasePublishableKey) {
+    res.status(401).json({ error: "ログイン状態を確認できません。再度ログインしてください。" });
+    return;
+  }
+
+  let stage: "subscription" | "trades" = "subscription";
+  try {
+    const usageStatus = await getAIUsageStatus(authenticated.authUserId);
+
+    const result = await loadProAnalysisForPlan(usageStatus.plan, async () => {
+      stage = "trades";
+      const rows = await loadAuthenticatedTradeRows(authenticated.authUserId!, authenticated.authAccessToken!);
+      return rows.map(toProAnalysisTrade);
+    });
+
+    if (!result.allowed) {
+      res.status(403).json({ error: "この分析機能はProプランで利用できます。" });
+      return;
+    }
+    res.status(200).json(result.analysis);
+  } catch (error) {
+    console.error("Pro analysis request failed", {
+      endpoint: "/api/pro-analysis",
+      stage,
+      errorName: error instanceof Error ? error.name : "UnknownError",
+      ...(error instanceof AuthenticatedDataError ? { status: error.status } : {}),
+    });
+    if (error instanceof AuthenticatedDataError && error.status === 413) {
+      res.status(413).json({ error: "分析対象の取引件数が上限を超えています。対象データを整理して再度お試しください。" });
+      return;
+    }
+    res.status(503).json({ error: "分析データを取得できませんでした。時間をおいて再度お試しください。" });
   }
 });
 

@@ -132,22 +132,15 @@ async function callUsageRPC<T>(functionName: string, body: Record<string, unknow
 
   if (!response.ok) {
     let code: string | undefined;
-    let message: string | undefined;
     try {
       const payload: unknown = await response.json();
       if (isObject(payload)) {
         if (typeof payload.code === "string" && /^[A-Za-z0-9_.-]{1,32}$/.test(payload.code)) code = payload.code;
-        if (typeof payload.message === "string") {
-          message = payload.message
-            .replace(/Bearer\s+\S+/gi, "Bearer [redacted]")
-            .replace(/\beyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, "[redacted]")
-            .slice(0, 300);
-        }
       }
     } catch {
       // エラーレスポンス本文がJSONでなくても、ステータスだけ記録する。
     }
-    console.error("AI usage RPC rejected", { functionName, status: response.status, code, message });
+    console.error("AI usage RPC rejected", { functionName, status: response.status, code });
     throw new AIUsageServiceError();
   }
 
@@ -210,7 +203,7 @@ export async function runMeteredAIAnalysis<T>(
     try {
       await operations.finalize(usage.reservationId, false);
     } catch {
-      console.error("Could not release AI usage reservation", { userId, analysisType });
+      console.error("Could not release AI usage reservation", { analysisType });
     }
     throw error;
   }

@@ -2,6 +2,7 @@ import { calculatePips, getInstrumentProfitCurrency, getTradeChartImages, parseM
 import { supabase } from "../lib/supabaseClient";
 import { isChartImageStorageWithinLimit, serializeChartImages } from "../chartImageStorage";
 import { handleTradeWriteError } from "./tradeWriteError";
+import { logSafeError } from "./safeErrorLog";
 
 const pendingChartImageLoads = new Map<string, Promise<string[]>>();
 
@@ -22,7 +23,7 @@ export async function loadTrades(): Promise<Trade[]> {
 
   if (error || imageIdsError) {
     const loadError = error ?? imageIdsError;
-    console.error("取引データの取得に失敗しました:", loadError);
+    logSafeError("取引データの取得に失敗しました", loadError);
     throw loadError;
   }
   const tradesWithImages = new Set(imageRows.map((row) => row.id));
@@ -89,7 +90,7 @@ export async function loadTradeChartImagesForTrades(tradeIds: string[]): Promise
   try {
     return await batchRequest;
   } catch (error) {
-    console.error("取引チャート画像の取得に失敗しました:", error);
+    logSafeError("取引チャート画像の取得に失敗しました", error);
     throw error;
   } finally {
     for (const [tradeId, request] of pendingById) {
@@ -202,7 +203,7 @@ export async function deleteTrade(id: string): Promise<boolean> {
     .maybeSingle();
 
   if (error) {
-    console.error("取引データの削除に失敗しました:", error);
+    logSafeError("取引データの削除に失敗しました", error);
     return false;
   }
 

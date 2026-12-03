@@ -12,7 +12,7 @@ interface ProFeatureLockProps {
 function ProFeatureLock({ title, isPro, isLoading, labels = [], compact = false, children }: ProFeatureLockProps) {
   const [showPlanInfo, setShowPlanInfo] = useState(false);
 
-  // クライアント内の分析表示を制御するロック。分析APIを追加するときは、サーバー側でもsubscriptions.planを検証する。
+  // ロック表示は案内用。分析結果は認証済みサーバーAPIでもプランを検証して返す。
   if (isPro) return <>{children}</>;
 
   const visibleLabels = labels.slice(0, 8);

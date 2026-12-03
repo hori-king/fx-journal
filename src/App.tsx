@@ -1,9 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   analyzeTrades,
-  analyzeWinRateByDirection,
-  analyzeWinRateBySymbol,
-  analyzeMethodPerformance,
   getTradePriceMove,
   type Trade
 } from "./tradeData";
@@ -29,6 +26,8 @@ import PlanManagementPage from "./components/PlanManagementPage";
 import { loadUnreadNotificationCount } from "./services/notificationService";
 import { isAiMockModeEnabled, requestFullAIAnalysis, requestSingleAIAnalysis, type AIAnalysis, type AIUsageWindow, type SingleAIAnalysis } from "./services/aiService";
 import { useSubscription } from "./hooks/useSubscription";
+import { loadProAnalysis, type ProAnalysisReport } from "./services/proAnalysisService";
+import { logSafeError } from "./services/safeErrorLog";
 
 type HomePage = "overview" | "analysis" | "trades" | "community" | "notifications" | "plan";
 const profitCurrencyOptions = ["JPY", "USD", "EUR", "GBP", "CHF", "AUD", "CAD", "NZD", "SGD", "HKD", "CNH", "MXN", "ZAR", "TRY", "PLN", "DKK", "HUF", "NOK", "SEK"];
@@ -73,7 +72,17 @@ function formatSignedProfitGroups(values: Record<string, number>) {
 function App() {
   const [isLoggedIn, setIsLoggedIn] = useState(false);
   const [userId, setUserId] = useState<string | null>(null);
-  const { subscription, error: subscriptionError } = useSubscription(userId);
+  const [proAnalysisState, setProAnalysisState] = useState<{
+    userId: string;
+    page: HomePage;
+    trades: Trade[];
+    report?: ProAnalysisReport;
+    error?: string;
+  } | null>(null);
+  const clearProAnalysisForFree = useCallback((loadedSubscription: { plan: string }) => {
+    if (loadedSubscription.plan !== "pro") setProAnalysisState(null);
+  }, []);
+  const { subscription, error: subscriptionError } = useSubscription(userId, clearProAnalysisForFree);
   const isPro = subscription?.plan === "pro";
   const isSubscriptionLoading = userId !== null && subscription === null && subscriptionError === null;
   const [showForm, setShowForm] = useState(false);
@@ -103,6 +112,7 @@ function App() {
 
   function clearUserScopedState() {
     setTradeList([]);
+    setProAnalysisState(null);
     setSelectedTrade(null);
     setIsEditing(false);
     setShowForm(false);
@@ -131,9 +141,9 @@ function App() {
       localStorage.setItem(`fx-journal-currency-${userId}`, currency);
       void supabase.auth.updateUser({ data: { profit_currency: currency } })
         .then(({ error }) => {
-          if (error) console.error("損益通貨の保存に失敗しました:", error);
+          if (error) logSafeError("損益通貨の保存に失敗しました", error);
         })
-        .catch((error: unknown) => console.error("損益通貨の保存に失敗しました:", error));
+        .catch((error: unknown) => logSafeError("損益通貨の保存に失敗しました", error));
     }
   }
 
@@ -157,9 +167,9 @@ function App() {
     localStorage.setItem(`fx-journal-hidden-methods-${userId}`, JSON.stringify(methods));
     void supabase.auth.updateUser({ data: { hidden_methods: methods } })
       .then(({ error }) => {
-        if (error) console.error("手法選択肢の保存に失敗しました:", error);
+        if (error) logSafeError("手法選択肢の保存に失敗しました", error);
       })
-      .catch((error: unknown) => console.error("手法選択肢の保存に失敗しました:", error));
+      .catch((error: unknown) => logSafeError("手法選択肢の保存に失敗しました", error));
   }
 
   function hideMethodOption(method: string) {
@@ -187,7 +197,7 @@ function App() {
           })));
         }
       } catch (error) {
-        console.error("取引データの読み込みに失敗しました:", error);
+        logSafeError("取引データの読み込みに失敗しました", error);
         if (isActive && requestGeneration === tradeRequestGenerationRef.current) {
           setTradeLoadError("取引データの読み込みに失敗しました。");
         }
@@ -211,7 +221,7 @@ function App() {
         if (isActive) setUnreadNotificationCount(count);
       })
       .catch((error: unknown) => {
-        console.error("未読通知数の取得に失敗しました:", error);
+        logSafeError("未読通知数の取得に失敗しました", error);
       });
     return () => {
       isActive = false;
@@ -274,9 +284,15 @@ function App() {
   const [endDate, setEndDate] = useState("");
 
   const analysis = analyzeTrades(tradeList);
-  const directionAnalysis = analyzeWinRateByDirection(tradeList);
-  const symbolAnalysis = analyzeWinRateBySymbol(tradeList);
-  const methodPerformance = analyzeMethodPerformance(tradeList);
+  const currentProAnalysisState = isPro && proAnalysisState?.userId === userId
+    && proAnalysisState.page === homePage && proAnalysisState.trades === tradeList
+    ? proAnalysisState
+    : null;
+  const proAnalysis = currentProAnalysisState?.report ?? null;
+  const proAnalysisError = currentProAnalysisState?.error ?? null;
+  const directionAnalysis = proAnalysis?.directionAnalysis ?? [];
+  const symbolAnalysis = proAnalysis?.symbolAnalysis ?? [];
+  const methodPerformance = proAnalysis?.methodAnalysis ?? [];
   const availableMethods = [...new Set([
     "水平線",
     "逆張り",
@@ -287,6 +303,28 @@ function App() {
   const filteredMethodPerformance = methodPerformance.filter((item) =>
     item.method.toLocaleLowerCase("ja").includes(methodSearch.trim().toLocaleLowerCase("ja"))
   );
+
+  useEffect(() => {
+    if (!userId || !isPro || (homePage !== "overview" && homePage !== "analysis")) {
+      return;
+    }
+
+    let isActive = true;
+    const tradesSnapshot = tradeList;
+    const pageSnapshot = homePage;
+    void loadProAnalysis()
+      .then((report) => {
+        if (isActive) setProAnalysisState({ userId, page: pageSnapshot, trades: tradesSnapshot, report });
+      })
+      .catch((error: unknown) => {
+        logSafeError("Pro分析データの取得に失敗しました", error);
+        if (isActive) setProAnalysisState({ userId, page: pageSnapshot, trades: tradesSnapshot, error: "Pro分析データを読み込めませんでした。時間をおいて再度お試しください。" });
+      });
+
+    return () => {
+      isActive = false;
+    };
+  }, [userId, isPro, homePage, tradeList]);
   const filteredTrades = tradeList.filter((trade) => {
     const symbolMatch = trade.symbol.toLowerCase().includes(tradeSearch.toLowerCase());
     const directionMatch = directionFilter === "ALL" || trade.direction === directionFilter;
@@ -328,7 +366,7 @@ function App() {
         }));
       })
       .catch((error: unknown) => {
-        console.error("一覧のチャート画像を読み込めませんでした:", error);
+        logSafeError("一覧のチャート画像を読み込めませんでした", error);
         if (isActive) {
           const failedIds = new Set(tradeIds);
           setTradeList((currentTrades) => currentTrades.map((trade) =>
@@ -375,7 +413,7 @@ function App() {
         setFullAIUsageWindow(response.usage ?? null);
       }
     } catch (error) {
-      console.error("AI分析エラー:", error);
+      logSafeError("AI分析エラー", error);
 
       if (currentUserIdRef.current === requestUserId && requestGeneration === aiRequestGenerationRef.current) {
         setAiError(error instanceof Error ? error.message : "AI分析に失敗しました");
@@ -401,7 +439,7 @@ function App() {
       }
 
     } catch (error) {
-      console.error("個別AI分析エラー:", error);
+      logSafeError("個別AI分析エラー", error);
 
       if (currentUserIdRef.current === requestUserId && requestGeneration === aiRequestGenerationRef.current) {
         setAiError(error instanceof Error ? error.message : "AI分析に失敗しました");
@@ -609,7 +647,9 @@ function App() {
                   >
                     <DashboardCard
                       title="平均利益"
-                      value={formatProfitGroups(analysis.averageProfitByCurrency)}
+                      value={proAnalysis
+                        ? formatProfitGroups(proAnalysis.summary.averageProfitByCurrency)
+                        : proAnalysisError ? "取得できません" : "読み込み中…"}
                     />
                   </ProFeatureLock>
                 </div>
@@ -652,9 +692,8 @@ function App() {
                     title="BUY / SELL別の勝率"
                     isPro={isPro}
                     isLoading={isSubscriptionLoading}
-                    labels={directionAnalysis.map((item) => item.direction)}
                   >
-                    <div className="pro-feature-section">
+                    {!proAnalysis ? <p role="status">{proAnalysisError ?? "Pro分析を読み込んでいます…"}</p> : <div className="pro-feature-section">
                       <h2>BUY / SELL別の勝率</h2>
                       <div className="analysis-list">
                         {directionAnalysis.map((item) => (
@@ -665,16 +704,15 @@ function App() {
                           </div>
                         ))}
                       </div>
-                    </div>
+                    </div>}
                   </ProFeatureLock>
 
                   <ProFeatureLock
                     title="通貨ペア別の勝率"
                     isPro={isPro}
                     isLoading={isSubscriptionLoading}
-                    labels={symbolAnalysis.map((item) => item.symbol)}
                   >
-                    <div className="pro-feature-section">
+                    {!proAnalysis ? <p role="status">{proAnalysisError ?? "Pro分析を読み込んでいます…"}</p> : <div className="pro-feature-section">
                       <h2>通貨ペア別の勝率</h2>
                       <div className="analysis-list">
                         {symbolAnalysis.map((item) => (
@@ -685,16 +723,15 @@ function App() {
                           </div>
                         ))}
                       </div>
-                    </div>
+                    </div>}
                   </ProFeatureLock>
 
                   <ProFeatureLock
                     title="手法別の成績"
                     isPro={isPro}
                     isLoading={isSubscriptionLoading}
-                    labels={methodPerformance.map((item) => item.method)}
                   >
-                    <div className="pro-feature-section">
+                    {!proAnalysis ? <p role="status">{proAnalysisError ?? "Pro分析を読み込んでいます…"}</p> : <div className="pro-feature-section">
                       <h2>手法別の成績</h2>
                       <div className="method-analysis-search">
                         <label htmlFor="method-analysis-search">手法を検索</label>
@@ -731,7 +768,7 @@ function App() {
                           ))}
                         </div>
                       )}
-                    </div>
+                    </div>}
                   </ProFeatureLock>
 
                   <div className="analysis-actions">

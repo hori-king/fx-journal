@@ -5,7 +5,7 @@
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "build": "tsc -p tsconfig.json",
-    "test": "tsx --test tests/aiUsage.test.ts tests/chartImages.test.ts tests/chartImageStorage.test.ts tests/tradeWriteError.test.ts tests/aiResponseRequest.test.ts tests/fullAnalysis.test.ts tests/aiUsageAdmin.test.ts tests/aiMockMode.test.ts tests/stripeBilling.test.ts",
+    "test": "tsx --test tests/aiUsage.test.ts tests/chartImages.test.ts tests/chartImageStorage.test.ts tests/tradeWriteError.test.ts tests/aiResponseRequest.test.ts tests/fullAnalysis.test.ts tests/aiUsageAdmin.test.ts tests/aiMockMode.test.ts tests/stripeBilling.test.ts tests/securityAccess.test.ts",
     "reset-ai-usage": "tsx src/resetAIUsage.ts",
     "start": "node dist/server.js"
   },

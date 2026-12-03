@@ -43,6 +43,10 @@ async function main() {
 }
 
 main().catch((error: unknown) => {
-  console.error(error instanceof Error ? error.message : "AI利用履歴をリセットできませんでした。");
+  const record = typeof error === "object" && error !== null ? error as Record<string, unknown> : {};
+  const code = typeof record.code === "string" && /^[A-Za-z0-9_.-]{1,32}$/.test(record.code) ? record.code : undefined;
+  const status = typeof record.status === "number" && Number.isInteger(record.status)
+    && record.status >= 100 && record.status <= 599 ? record.status : undefined;
+  console.error("AI利用履歴をリセットできませんでした。", { ...(code ? { code } : {}), ...(status ? { status } : {}) });
   process.exitCode = 1;
 });

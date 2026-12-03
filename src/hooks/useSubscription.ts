@@ -1,7 +1,17 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { loadMySubscription, type UserSubscription } from "../services/subscriptionService";
+import { logSafeError } from "../services/safeErrorLog";
 
-export function useSubscription(userId: string | null) {
+export function useSubscription(
+  userId: string | null,
+  onSubscriptionLoaded?: (subscription: UserSubscription) => void,
+) {
+  const onSubscriptionLoadedRef = useRef(onSubscriptionLoaded);
+
+  useEffect(() => {
+    onSubscriptionLoadedRef.current = onSubscriptionLoaded;
+  }, [onSubscriptionLoaded]);
+
   const [result, setResult] = useState<{
     userId: string;
     subscription?: UserSubscription;
@@ -15,10 +25,13 @@ export function useSubscription(userId: string | null) {
 
     loadMySubscription(userId)
       .then((currentSubscription) => {
-        if (isActive) setResult({ userId, subscription: currentSubscription });
+        if (isActive) {
+          setResult({ userId, subscription: currentSubscription });
+          onSubscriptionLoadedRef.current?.(currentSubscription);
+        }
       })
       .catch((loadError: unknown) => {
-        console.error("プラン情報の読み込みに失敗しました:", loadError);
+        logSafeError("プラン情報の読み込みに失敗しました", loadError);
         if (isActive) setResult({ userId, error: "プラン情報を取得できませんでした。" });
       });
 

@@ -1,4 +1,5 @@
 import { supabase } from "../lib/supabaseClient";
+import { logSafeError } from "./safeErrorLog";
 
 function translateAuthError(message: string) {
   const normalized = message.toLowerCase();
@@ -35,7 +36,7 @@ export async function signUp(email: string, password: string) {
   });
 
   if (error) {
-    console.error("新規登録に失敗しました:", error);
+    logSafeError("新規登録に失敗しました", error);
     return {
       success: false,
       error: translateAuthError(error.message),
@@ -55,7 +56,7 @@ export async function signIn(email: string, password: string) {
   });
 
   if (error) {
-    console.error("ログインに失敗しました:", error);
+    logSafeError("ログインに失敗しました", error);
     return {
       success: false,
       error: translateAuthError(error.message),
@@ -72,7 +73,7 @@ export async function signOut() {
   const { error } = await supabase.auth.signOut();
 
   if (error) {
-    console.error("ログアウトに失敗しました:", error);
+    logSafeError("ログアウトに失敗しました", error);
     return false;
   }
 
@@ -83,7 +84,7 @@ export async function getCurrentSession() {
   const { data, error } = await supabase.auth.getSession();
 
   if (error) {
-    console.error("セッションの取得に失敗しました:", error);
+    logSafeError("セッションの取得に失敗しました", error);
     return null;
   }
 

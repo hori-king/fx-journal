@@ -4,6 +4,7 @@ import {
   markNotificationRead,
   type CommunityNotification,
 } from "../services/notificationService";
+import { logSafeError } from "../services/safeErrorLog";
 
 type NotificationsPageProps = {
   userId: string;
@@ -36,7 +37,7 @@ function NotificationsPage({ userId, onNotificationRead, onOpenPost }: Notificat
     try {
       setNotifications(await loadNotifications(userId));
     } catch (error) {
-      console.error("通知の読み込みに失敗しました:", error);
+      logSafeError("通知の読み込みに失敗しました", error);
       setLoadError("通知を読み込めませんでした。時間をおいて再度お試しください。");
     } finally {
       setIsLoading(false);
@@ -50,7 +51,7 @@ function NotificationsPage({ userId, onNotificationRead, onOpenPost }: Notificat
         if (isActive) setNotifications(items);
       })
       .catch((error: unknown) => {
-        console.error("通知の読み込みに失敗しました:", error);
+        logSafeError("通知の読み込みに失敗しました", error);
         if (isActive) setLoadError("通知を読み込めませんでした。時間をおいて再度お試しください。");
       })
       .finally(() => {
@@ -75,7 +76,7 @@ function NotificationsPage({ userId, onNotificationRead, onOpenPost }: Notificat
       }
       onOpenPost(notification.postId);
     } catch (error) {
-      console.error("通知を既読にできませんでした:", error);
+      logSafeError("通知を既読にできませんでした", error);
       setActionError("通知を開けませんでした。通信状態を確認してもう一度お試しください。");
     } finally {
       setOpeningNotificationId(null);

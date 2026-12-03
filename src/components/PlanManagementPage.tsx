@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { createProCheckoutSession, loadMyAIUsageStatus, type AIUsageQuota, type AIUsageStatus } from "../services/aiUsageService";
 import { createProCustomerPortalSession } from "../services/billingService";
+import { logSafeError } from "../services/safeErrorLog";
 
 type PlanManagementPageProps = { userId: string };
 
@@ -104,7 +105,7 @@ function PlanManagementPage({ userId }: PlanManagementPageProps) {
         }
       })
       .catch((loadError: unknown) => {
-        console.error("契約管理情報の読み込みに失敗しました:", loadError);
+        logSafeError("契約管理情報の読み込みに失敗しました", loadError);
         if (active) setError(loadError instanceof Error ? loadError.message : "契約情報を取得できませんでした。");
       })
       .finally(() => { if (active) setIsLoading(false); });
