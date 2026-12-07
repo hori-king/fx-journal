@@ -1,93 +1,31 @@
-# React + TypeScript + Vite
+# FX運用ノート
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+FX運用ノートは、FXの取引内容とエントリーの根拠を記録し、取引後に自分の判断を振り返るためのWebアプリです。価格や損益とあわせて、使った手法やチャート画像を残せます。
 
-Currently, two official plugins are available:
+[FX運用ノートを開く](https://fx-journal-phi.vercel.app/)
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+## 主な機能
 
-## React Compiler
+| 機能 | できること |
+| --- | --- |
+| 取引の記録 | 銘柄、売買方向、時間足、エントリー価格、決済価格、ロット数、取引時刻、手法・根拠などを入力できます。保存した取引は編集・削除できます。 |
+| チャート画像の添付 | 取引ごとにチャート画像を最大5枚添付できます。 |
+| 履歴の検索 | 銘柄、売買方向、取引結果、期間を指定して過去の取引を探せます。 |
+| 成績の集計 | ホームで総取引数、勝率、勝ち・負け・引き分けの件数などを確認できます。 |
+| Pro向けの分析 | 「分析」で売買方向別・通貨ペア別の勝率や、手法別の成績を確認できます。 |
+| コミュニティ | 投稿やコメントを通じて、取引の振り返りや気づきを共有できます。 |
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+## 使い方
 
-## Expanding the ESLint configuration
+1. [公開ページ](https://fx-journal-phi.vercel.app/)を開き、メールアドレスとパスワードで新規登録します。登録済みの場合はログインします。
+2. 「取引」から「＋ 取引を追加」を選びます。
+3. 取引内容を手入力し、必要に応じて手法・根拠やチャート画像を追加して保存します。
+4. 「取引」で過去の記録を確認し、「ホーム」で勝率などの集計を見ながら振り返ります。
 
-If you are developing a production application, we recommend updating the configuration to enable type-aware lint rules:
+コミュニティに投稿する際は、口座番号や個人情報が画像や本文に含まれていないことを確認してください。
 
-```js
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
+## 技術構成
 
-      // Remove tseslint.configs.recommended and replace with this
-      tseslint.configs.recommendedTypeChecked,
-      // Alternatively, use this for stricter rules
-      tseslint.configs.strictTypeChecked,
-      // Optionally, add this for stylistic rules
-      tseslint.configs.stylisticTypeChecked,
-
-      // Other configs...
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
-
-```
-
-## AI分析の開発用モック
-
-フロントエンドの `.env.local` に `VITE_AI_MOCK_MODE=true` を設定し、Viteの開発サーバーを再起動すると、個別・全取引AI分析で固定のサンプル結果を表示します。画像付き取引では画像あり用の表示例を使いますが、実画像は送信しません。モックはOpenAI API・SupabaseのAI利用履歴を呼び出しません。
-
-この設定は `npm run dev` の開発環境でのみ有効です。production buildでは `import.meta.env.DEV` と `import.meta.env.PROD` の両方を検査するため、環境変数を `true` にしてもモックは無効です。
-
-## テストユーザーのAI利用履歴リセット
-
-本番AI APIを使うE2E確認など、実際に消費した利用履歴を戻す必要がある場合だけ、バックエンドのローカル管理スクリプトを使います。`backend/.env` に `SUPABASE_URL`、`SUPABASE_SERVICE_ROLE_KEY`、専用テストアカウントのUUIDを `AI_USAGE_RESET_TEST_USER_ID` として設定してください。service role keyをフロントエンド環境へ設定しないでください。
-
-`backend` ディレクトリで次を実行し、表示された確認文を入力します。環境変数に登録したテストユーザー以外は指定できず、通常ユーザー向けAPIはありません。
-
-```sh
-npm run reset-ai-usage -- <テストユーザーID>
-```
-
-リセット処理は指定されたユーザーの `ai_usage` 行だけを削除します。実行前に専用テストアカウントIDと対象プロジェクトを確認してください。
-
-You can also install [eslint-plugin-react-x](https://npmx.dev/package/eslint-plugin-react-x) and [eslint-plugin-react-dom](https://npmx.dev/package/eslint-plugin-react-dom) for React-specific lint rules:
-
-```js
-// eslint.config.js
-import reactX from 'eslint-plugin-react-x'
-import reactDom from 'eslint-plugin-react-dom'
-
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-      // Enable lint rules for React
-      reactX.configs['recommended-typescript'],
-      // Enable lint rules for React DOM
-      reactDom.configs.recommended,
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
-
-```
+- フロントエンド：React、TypeScript、Vite
+- 認証・データ管理：Supabase
+- ホスティング：Vercel
