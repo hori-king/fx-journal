@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { signIn, signUp } from "../services/authService";
+import { getPasswordValidationMessage } from "../services/passwordPolicy";
 
 type AuthFormProps = {
   onLogin: () => void;
@@ -25,21 +26,10 @@ function AuthForm({ onLogin }: AuthFormProps) {
       return;
     }
 
-    if (isSignUp && password.length < 8) {
-      setMessage("パスワードは8文字以上で入力してください。");
-      return;
-    }
-
     if (isSignUp) {
-      const missingRequirements = [
-        !/[A-Z]/.test(password) && "英大文字",
-        !/[a-z]/.test(password) && "英小文字",
-        !/[0-9]/.test(password) && "数字",
-        !/[^A-Za-z0-9\s]/.test(password) && "特殊文字",
-      ].filter(Boolean);
-
-      if (missingRequirements.length > 0) {
-        setMessage(`パスワードには${missingRequirements.join("・")}を含めてください。`);
+      const passwordError = getPasswordValidationMessage(password);
+      if (passwordError) {
+        setMessage(passwordError);
         return;
       }
     }
@@ -91,10 +81,11 @@ function AuthForm({ onLogin }: AuthFormProps) {
             onChange={(e) => setPassword(e.target.value)}
             placeholder="パスワードを入力"
             autoComplete={isSignUp ? "new-password" : "current-password"}
+            minLength={isSignUp ? 12 : undefined}
           />
           {isSignUp && (
             <p className="auth-password-hint">
-              8文字以上で、英大文字・英小文字・数字・特殊文字をすべて含めてください。
+              パスワードの条件：12文字以上、英大文字・英小文字・数字・記号をそれぞれ1文字以上含めてください。
             </p>
           )}
         </div>
