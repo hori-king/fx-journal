@@ -16,27 +16,49 @@ export function useSubscription(
     userId: string;
     subscription?: UserSubscription;
     error?: string;
+    loading?: boolean;
   } | null>(null);
 
   useEffect(() => {
     let isActive = true;
+    let requestInProgress = false;
+    let lastRefreshAt = 0;
 
     if (!userId) return;
 
-    loadMySubscription(userId)
-      .then((currentSubscription) => {
+    const refreshSubscription = async (hideCurrentPlan: boolean) => {
+      if (!isActive || requestInProgress) return;
+      requestInProgress = true;
+      lastRefreshAt = Date.now();
+      if (hideCurrentPlan) setResult({ userId, loading: true });
+
+      try {
+        const currentSubscription = await loadMySubscription(userId);
         if (isActive) {
           setResult({ userId, subscription: currentSubscription });
           onSubscriptionLoadedRef.current?.(currentSubscription);
         }
-      })
-      .catch((loadError: unknown) => {
+      } catch (loadError: unknown) {
         logSafeError("プラン情報の読み込みに失敗しました", loadError);
         if (isActive) setResult({ userId, error: "プラン情報を取得できませんでした。" });
-      });
+      } finally {
+        requestInProgress = false;
+      }
+    };
+
+    const refreshOnReturn = () => {
+      if (document.visibilityState === "hidden" || Date.now() - lastRefreshAt < 3000) return;
+      void refreshSubscription(true);
+    };
+
+    void refreshSubscription(false);
+    window.addEventListener("focus", refreshOnReturn);
+    document.addEventListener("visibilitychange", refreshOnReturn);
 
     return () => {
       isActive = false;
+      window.removeEventListener("focus", refreshOnReturn);
+      document.removeEventListener("visibilitychange", refreshOnReturn);
     };
   }, [userId]);
 

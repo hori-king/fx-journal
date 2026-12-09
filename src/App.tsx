@@ -27,6 +27,7 @@ import { loadUnreadNotificationCount } from "./services/notificationService";
 import { isAiMockModeEnabled, requestFullAIAnalysis, requestSingleAIAnalysis, type AIAnalysis, type AIUsageWindow, type SingleAIAnalysis } from "./services/aiService";
 import { useSubscription } from "./hooks/useSubscription";
 import { loadProAnalysis, type ProAnalysisReport } from "./services/proAnalysisService";
+import { isProAnalysisStateCurrent, ProAnalysisRequestTracker, type ProAnalysisState } from "./services/proAnalysisState";
 import { logSafeError } from "./services/safeErrorLog";
 
 type HomePage = "overview" | "analysis" | "trades" | "community" | "notifications" | "plan";
@@ -72,15 +73,13 @@ function formatSignedProfitGroups(values: Record<string, number>) {
 function App() {
   const [isLoggedIn, setIsLoggedIn] = useState(false);
   const [userId, setUserId] = useState<string | null>(null);
-  const [proAnalysisState, setProAnalysisState] = useState<{
-    userId: string;
-    page: HomePage;
-    trades: Trade[];
-    report?: ProAnalysisReport;
-    error?: string;
-  } | null>(null);
+  const [proAnalysisState, setProAnalysisState] = useState<ProAnalysisState<Trade, ProAnalysisReport> | null>(null);
+  const proAnalysisRequestTrackerRef = useRef(new ProAnalysisRequestTracker());
   const clearProAnalysisForFree = useCallback((loadedSubscription: { plan: string }) => {
-    if (loadedSubscription.plan !== "pro") setProAnalysisState(null);
+    if (loadedSubscription.plan !== "pro") {
+      proAnalysisRequestTrackerRef.current.invalidate();
+      setProAnalysisState(null);
+    }
   }, []);
   const { subscription, error: subscriptionError } = useSubscription(userId, clearProAnalysisForFree);
   const isPro = subscription?.plan === "pro";
@@ -112,6 +111,7 @@ function App() {
 
   function clearUserScopedState() {
     setTradeList([]);
+    proAnalysisRequestTrackerRef.current.invalidate();
     setProAnalysisState(null);
     setSelectedTrade(null);
     setIsEditing(false);
@@ -127,6 +127,13 @@ function App() {
     setUnreadNotificationCount(0);
     setOpenCommunityPostId(null);
     setHomePage("overview");
+  }
+
+  function navigateToPage(page: HomePage) {
+    if (page === homePage) return;
+    proAnalysisRequestTrackerRef.current.invalidate();
+    setProAnalysisState(null);
+    setHomePage(page);
   }
 
   function restoreDisplayCurrency(id: string, profileCurrency?: unknown) {
@@ -284,10 +291,12 @@ function App() {
   const [endDate, setEndDate] = useState("");
 
   const analysis = analyzeTrades(tradeList);
-  const currentProAnalysisState = isPro && proAnalysisState?.userId === userId
-    && proAnalysisState.page === homePage && proAnalysisState.trades === tradeList
-    ? proAnalysisState
-    : null;
+  const currentProAnalysisState = isProAnalysisStateCurrent(proAnalysisState, {
+    isPro,
+    userId,
+    page: homePage,
+    trades: tradeList,
+  }) ? proAnalysisState : null;
   const proAnalysis = currentProAnalysisState?.report ?? null;
   const proAnalysisError = currentProAnalysisState?.error ?? null;
   const directionAnalysis = proAnalysis?.directionAnalysis ?? [];
@@ -310,19 +319,29 @@ function App() {
     }
 
     let isActive = true;
+    const tracker = proAnalysisRequestTrackerRef.current;
+    const requestGeneration = tracker.begin();
+    const analysisUserId = userId;
     const tradesSnapshot = tradeList;
     const pageSnapshot = homePage;
     void loadProAnalysis()
       .then((report) => {
-        if (isActive) setProAnalysisState({ userId, page: pageSnapshot, trades: tradesSnapshot, report });
+        if (isActive && tracker.isCurrent(requestGeneration)) {
+          setProAnalysisState({ userId: analysisUserId, page: pageSnapshot, trades: tradesSnapshot, report });
+        }
       })
       .catch((error: unknown) => {
         logSafeError("Pro分析データの取得に失敗しました", error);
-        if (isActive) setProAnalysisState({ userId, page: pageSnapshot, trades: tradesSnapshot, error: "Pro分析データを読み込めませんでした。時間をおいて再度お試しください。" });
+        if (isActive && tracker.isCurrent(requestGeneration)) {
+          setProAnalysisState({ userId: analysisUserId, page: pageSnapshot, trades: tradesSnapshot, error: "Pro分析データを読み込めませんでした。時間をおいて再度お試しください。" });
+        }
       });
 
     return () => {
       isActive = false;
+      if (tracker.isCurrent(requestGeneration)) {
+        tracker.invalidate();
+      }
     };
   }, [userId, isPro, homePage, tradeList]);
   const filteredTrades = tradeList.filter((trade) => {
@@ -603,7 +622,7 @@ function App() {
                       type="button"
                       className={homePage === page ? "active" : ""}
                       aria-current={homePage === page ? "page" : undefined}
-                      onClick={() => setHomePage(page)}
+                      onClick={() => navigateToPage(page)}
                     >
                       <span className="home-navigation-icon" aria-hidden="true">{icon}</span>
                       <span>{label}</span>
@@ -679,7 +698,7 @@ function App() {
                     <button type="button" onClick={() => setShowForm(true)}>
                       ＋ 取引を追加
                     </button>
-                    <button type="button" onClick={() => setHomePage("trades")}>
+                    <button type="button" onClick={() => navigateToPage("trades")}>
                       取引履歴を見る
                     </button>
                   </div>
@@ -1009,7 +1028,7 @@ function App() {
                   onNotificationRead={() => setUnreadNotificationCount((count) => Math.max(0, count - 1))}
                   onOpenPost={(postId) => {
                     setOpenCommunityPostId(postId);
-                    setHomePage("community");
+                    navigateToPage("community");
                   }}
                 />
               )}

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { loadProAnalysisForPlan } from "../src/proAnalysis.js";
 import { getSafeErrorDiagnostics, logSafeError } from "../../src/services/safeErrorLog.ts";
+import { isProAnalysisStateCurrent, ProAnalysisRequestTracker } from "../../src/services/proAnalysisState.ts";
 
 test("free plan is denied before trade data is loaded", async () => {
   let tradeLoadCalled = false;
@@ -76,4 +77,28 @@ test("safe error logger never writes Supabase message, details, hint, or UUID", 
 
   assert.deepEqual(logEntries, [["取引読み込み失敗", { code: "42501", status: 403 }]]);
   assert.equal(JSON.stringify(logEntries).includes(privateText), false);
+});
+
+test("Pro analysis state is hidden after plan, user, page, or trade snapshot changes", () => {
+  const trades = [{ id: "trade-1" }];
+  const state = { userId: "user-a", page: "analysis" as const, trades, report: { secret: "Pro data" } };
+
+  assert.equal(isProAnalysisStateCurrent(state, { isPro: true, userId: "user-a", page: "analysis", trades }), true);
+  assert.equal(isProAnalysisStateCurrent(state, { isPro: false, userId: "user-a", page: "analysis", trades }), false);
+  assert.equal(isProAnalysisStateCurrent(state, { isPro: true, userId: "user-b", page: "analysis", trades }), false);
+  assert.equal(isProAnalysisStateCurrent(state, { isPro: true, userId: "user-a", page: "overview", trades }), false);
+  assert.equal(isProAnalysisStateCurrent(state, { isPro: true, userId: "user-a", page: "analysis", trades: [] }), false);
+  assert.equal(isProAnalysisStateCurrent(null, { isPro: true, userId: "user-a", page: "analysis", trades }), false);
+});
+
+test("a stale Pro analysis request cannot restore results after a newer request or invalidation", () => {
+  const tracker = new ProAnalysisRequestTracker();
+  const oldRequest = tracker.begin();
+  const newRequest = tracker.begin();
+
+  assert.equal(tracker.isCurrent(oldRequest), false);
+  assert.equal(tracker.isCurrent(newRequest), true);
+
+  tracker.invalidate();
+  assert.equal(tracker.isCurrent(newRequest), false);
 });
