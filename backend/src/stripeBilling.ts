@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 
 type JsonObject = Record<string, unknown>;
+export type StripeMode = "test" | "live";
 type CheckoutReservation = { allowed: boolean; stripe_customer_id: string | null };
 type PortalSubscription = {
   plan: "free" | "pro";
@@ -20,27 +21,27 @@ function isObject(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function safeStripeErrorText(value: unknown, maxLength: number): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const safe = value
-    .replace(/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/g, "[redacted-email]")
-    .replace(/\b(?:cus|pm|acct|sub|cs|pi|in)_[A-Za-z0-9]+\b/g, "[redacted-id]")
-    .replace(/\b(?:\d[ -]*?){13,19}\b/g, "[redacted-number]")
-    .replace(/[\r\n\t]+/g, " ")
-    .slice(0, maxLength);
-  return safe || undefined;
-}
-
 function stripeErrorLogDetails(payload: unknown, response: Response) {
   const error = isObject(payload) && isObject(payload.error) ? payload.error : undefined;
+  const safeCode = (value: unknown, pattern: RegExp): string | undefined =>
+    typeof value === "string" && pattern.test(value) ? value : undefined;
   return {
     status: response.status,
-    requestId: safeStripeErrorText(response.headers.get("request-id"), 100),
-    type: safeStripeErrorText(error?.type, 64),
-    code: safeStripeErrorText(error?.code, 100),
-    param: safeStripeErrorText(error?.param, 160),
-    message: safeStripeErrorText(error?.message, 500),
+    type: safeCode(error?.type, /^[a-z][a-z0-9_]{0,63}$/),
+    code: safeCode(error?.code, /^[a-z][a-z0-9_]{0,99}$/),
+    param: safeCode(error?.param, /^[A-Za-z][A-Za-z0-9_.\x5B\x5D]{0,159}$/),
   };
+}
+
+function stripeResourceName(path: string): string {
+  if (path.startsWith("/checkout/sessions")) return "checkout_session";
+  if (path.startsWith("/billing_portal/sessions")) return "portal_session";
+  if (path.startsWith("/billing_portal/configurations/")) return "portal_configuration";
+  if (path.startsWith("/prices/")) return "price";
+  if (path.startsWith("/customers")) return "customer";
+  if (path.startsWith("/subscriptions")) return "subscription";
+  if (path.startsWith("/invoices/")) return "invoice";
+  return "other";
 }
 
 export function validateCheckoutReturnUrls(
@@ -92,7 +93,12 @@ export function validateCheckoutReturnUrls(
   }
 }
 
+export function stripeModeMatchesSecretKey(mode: StripeMode, secretKey: string): boolean {
+  return secretKey.startsWith(mode === "test" ? "sk_test_" : "sk_live_");
+}
+
 function stripeConfiguration() {
+  const modeValue = process.env.STRIPE_MODE;
   const secretKey = process.env.STRIPE_SECRET_KEY;
   const priceId = process.env.STRIPE_PRO_PRICE_ID;
   const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
@@ -100,13 +106,19 @@ function stripeConfiguration() {
   const cancelUrl = process.env.STRIPE_CANCEL_URL;
   const frontendOrigin = process.env.FRONTEND_ORIGIN;
 
-  if (!secretKey?.startsWith("sk_test_") || !priceId || !webhookSecret?.startsWith("whsec_") || !successUrl || !cancelUrl) {
-    throw new StripeBillingError("Stripe Test Modeの設定が不足しています。");
+  if (modeValue !== "test" && modeValue !== "live") {
+    console.error("Stripe mode configuration is missing or invalid", { field: "STRIPE_MODE" });
+    throw new StripeBillingError("Stripe Modeの設定が正しくありません。管理者へお問い合わせください。");
+  }
+  const mode: StripeMode = modeValue;
+  if (!secretKey || !stripeModeMatchesSecretKey(mode, secretKey) || !priceId || !webhookSecret?.startsWith("whsec_") || !successUrl || !cancelUrl) {
+    console.error("Stripe configuration is incomplete or does not match STRIPE_MODE", { mode });
+    throw new StripeBillingError("Stripe決済設定が選択モードと一致しません。管理者へお問い合わせください。");
   }
   if (!frontendOrigin) throw new StripeBillingError("決済画面の戻り先が設定されていません。");
 
   validateCheckoutReturnUrls(frontendOrigin, successUrl, cancelUrl, process.env.NODE_ENV === "production");
-  return { secretKey, priceId, webhookSecret, successUrl, cancelUrl };
+  return { mode, secretKey, priceId, webhookSecret, successUrl, cancelUrl };
 }
 
 function stripeApiBase(): string {
@@ -143,7 +155,7 @@ async function stripeRequest<T>(path: string, method: "GET" | "POST", params?: U
   if (!response.ok) {
     console.error("Stripe API request failed", {
       method,
-      path,
+      resource: stripeResourceName(path),
       ...stripeErrorLogDetails(payload, response),
     });
     throw new StripeBillingError("Stripe決済を開始できませんでした。設定を確認してください。", response.status >= 500 ? 503 : 400);
@@ -191,13 +203,20 @@ function formValue(form: URLSearchParams, key: string, value: string | number | 
   form.set(key, String(value));
 }
 
-export function validateProPrice(price: unknown): boolean {
-  if (!isObject(price) || price.active !== true || price.livemode !== false || price.type !== "recurring"
+export function validateProPrice(price: unknown, mode: StripeMode): boolean {
+  if (!isObject(price) || price.active !== true || price.livemode !== (mode === "live") || price.type !== "recurring"
       || price.currency !== "jpy" || price.unit_amount !== 580 || price.tax_behavior !== "inclusive") return false;
   return isObject(price.recurring)
     && price.recurring.interval === "month"
     && price.recurring.interval_count === 1
     && (price.recurring.trial_period_days === null || price.recurring.trial_period_days === undefined);
+}
+
+export function validatePortalConfiguration(value: unknown, configurationId: string, mode: StripeMode): boolean {
+  if (!isObject(value) || value.id !== configurationId || value.active !== true || value.livemode !== (mode === "live")) return false;
+  const features = isObject(value.features) ? value.features : null;
+  const cancellation = features && isObject(features.subscription_cancel) ? features.subscription_cancel : null;
+  return Boolean(cancellation && cancellation.enabled === true && cancellation.mode === "at_period_end");
 }
 
 function isPortalSubscription(value: unknown): value is PortalSubscription {
@@ -278,21 +297,17 @@ export async function createProCustomerPortalSession(userId: string): Promise<st
     retrieveSubscription(subscriptionRow.stripe_subscription_id),
     stripeRequest<unknown>(`/billing_portal/configurations/${encodeURIComponent(configurationId)}`, "GET"),
   ]);
-  if (!isObject(customer) || customer.deleted === true || customer.id !== subscriptionRow.stripe_customer_id
+  if (!isObject(customer) || customer.deleted === true || customer.livemode !== (config.mode === "live")
+      || customer.id !== subscriptionRow.stripe_customer_id
       || !isObject(customer.metadata) || customer.metadata.supabase_user_id !== userId) {
     throw new StripeBillingError("Stripe顧客とログインユーザーの紐付けを確認できませんでした。", 409);
   }
-  if (!isExpectedSubscription(subscription, subscriptionRow.stripe_customer_id, userId, config.priceId)
+  if (!isExpectedSubscription(subscription, subscriptionRow.stripe_customer_id, userId, config.priceId, config.mode)
       || subscription.id !== subscriptionRow.stripe_subscription_id || subscription.status !== "active"
       || (subscriptionPeriodEnd(subscription) ? Date.parse(subscriptionPeriodEnd(subscription)!) : 0) <= Date.now()) {
     throw new StripeBillingError("有効なStripe契約を確認できませんでした。契約状態を再読み込みしてください。", 409);
   }
-  const features = isObject(portalConfiguration) && isObject(portalConfiguration.features)
-    ? portalConfiguration.features : null;
-  const cancellation = features && isObject(features.subscription_cancel) ? features.subscription_cancel : null;
-  if (!isObject(portalConfiguration) || portalConfiguration.id !== configurationId
-      || portalConfiguration.active !== true || portalConfiguration.livemode !== false
-      || !cancellation || cancellation.enabled !== true || cancellation.mode !== "at_period_end") {
+  if (!validatePortalConfiguration(portalConfiguration, configurationId, config.mode)) {
     console.error("Stripe portal configuration is inactive or allows unsupported cancellation", {
       configurationId: maskedStripeId(configurationId),
     });
@@ -304,7 +319,8 @@ export async function createProCustomerPortalSession(userId: string): Promise<st
   formValue(sessionForm, "configuration", configurationId);
   formValue(sessionForm, "return_url", portalReturnUrl(process.env.FRONTEND_ORIGIN ?? ""));
   const session = await stripeRequest<unknown>("/billing_portal/sessions", "POST", sessionForm);
-  if (!isObject(session) || typeof session.url !== "string" || !session.url.startsWith("https://billing.stripe.com/")) {
+  if (!isObject(session) || session.livemode !== (config.mode === "live")
+      || typeof session.url !== "string" || !session.url.startsWith("https://billing.stripe.com/")) {
     throw new StripeBillingError("Stripe契約管理画面のURLを取得できませんでした。");
   }
   return session.url;
@@ -317,8 +333,8 @@ export function stripeEventCanActivatePro(eventType: string): boolean {
 export async function createProCheckout(userId: string, email?: string): Promise<string> {
   const config = stripeConfiguration();
   const price = await stripeRequest<unknown>(`/prices/${encodeURIComponent(config.priceId)}`, "GET");
-  if (!validateProPrice(price)) {
-    console.error("Stripe Pro price configuration is invalid", { priceId: config.priceId });
+  if (!validateProPrice(price, config.mode)) {
+    console.error("Stripe Pro price configuration is invalid", { mode: config.mode });
     throw new StripeBillingError("月額580円（税込）のPro価格がStripe側に正しく設定されていません。");
   }
 
@@ -335,7 +351,8 @@ export async function createProCheckout(userId: string, email?: string): Promise
       if (email) formValue(customerForm, "email", email);
       formValue(customerForm, "metadata[supabase_user_id]", userId);
       const customer = await stripeRequest<unknown>("/customers", "POST", customerForm, `supabase-customer-${userId}`);
-      if (!isObject(customer) || typeof customer.id !== "string" || !isObject(customer.metadata) || customer.metadata.supabase_user_id !== userId) {
+      if (!isObject(customer) || customer.livemode !== (config.mode === "live")
+          || typeof customer.id !== "string" || !isObject(customer.metadata) || customer.metadata.supabase_user_id !== userId) {
         throw new StripeBillingError("Stripe顧客を安全に紐付けられませんでした。");
       }
       customerId = customer.id;
@@ -343,7 +360,8 @@ export async function createProCheckout(userId: string, email?: string): Promise
       if (linked !== true) throw new StripeBillingError("Stripe顧客を契約情報へ保存できませんでした。");
     } else {
       const existingCustomer = await stripeRequest<unknown>(`/customers/${encodeURIComponent(customerId)}`, "GET");
-      if (!isObject(existingCustomer) || existingCustomer.deleted === true || !isObject(existingCustomer.metadata)
+      if (!isObject(existingCustomer) || existingCustomer.deleted === true
+          || existingCustomer.livemode !== (config.mode === "live") || !isObject(existingCustomer.metadata)
           || existingCustomer.metadata.supabase_user_id !== userId) {
         throw new StripeBillingError("保存済みStripe顧客とログインユーザーの紐付けを確認できませんでした。");
       }
@@ -354,7 +372,8 @@ export async function createProCheckout(userId: string, email?: string): Promise
       "GET",
       new URLSearchParams({ customer: customerId, status: "all", limit: "100" }),
     );
-    if (!isObject(subscriptions) || !Array.isArray(subscriptions.data) || subscriptions.has_more === true) {
+    if (!isObject(subscriptions) || !Array.isArray(subscriptions.data) || subscriptions.has_more === true
+        || subscriptions.data.some((item) => !isObject(item) || item.livemode !== (config.mode === "live"))) {
       throw new StripeBillingError("Stripeの既存契約状態を確認できませんでした。");
     }
     const blockingStatuses = new Set(["active", "trialing", "past_due", "unpaid", "paused", "incomplete"]);
@@ -378,7 +397,8 @@ export async function createProCheckout(userId: string, email?: string): Promise
     formValue(sessionForm, "metadata[supabase_user_id]", userId);
     formValue(sessionForm, "subscription_data[metadata][supabase_user_id]", userId);
     const session = await stripeRequest<unknown>("/checkout/sessions", "POST", sessionForm);
-    if (!isObject(session) || typeof session.url !== "string" || !session.url.startsWith("https://checkout.stripe.com/")) {
+    if (!isObject(session) || session.livemode !== (config.mode === "live")
+        || typeof session.url !== "string" || !session.url.startsWith("https://checkout.stripe.com/")) {
       throw new StripeBillingError("Stripe Checkout URLを取得できませんでした。");
     }
     return session.url;
@@ -440,19 +460,21 @@ function subscriptionPeriodEnd(subscription: JsonObject): string | null {
   return unixIso(items.data[0].current_period_end);
 }
 
-function isExpectedSubscription(subscription: unknown, customerId: string, userId: string, priceId: string): subscription is JsonObject {
+function isExpectedSubscription(subscription: unknown, customerId: string, userId: string, priceId: string, mode: StripeMode): subscription is JsonObject {
   return isObject(subscription)
+    && subscription.livemode === (mode === "live")
     && stripeId(subscription.customer) === customerId
     && isObject(subscription.metadata)
     && subscription.metadata.supabase_user_id === userId
     && subscriptionPriceId(subscription) === priceId;
 }
 
-type StripeWebhookEvent = { id: string; type: string; created: number; data: { object: unknown } };
+type StripeWebhookEvent = { id: string; type: string; created: number; livemode: boolean; data: { object: unknown } };
 
 function webhookEvent(value: unknown): value is StripeWebhookEvent {
   return isObject(value) && typeof value.id === "string" && typeof value.type === "string"
-    && typeof value.created === "number" && isObject(value.data) && "object" in value.data;
+    && typeof value.created === "number" && typeof value.livemode === "boolean"
+    && isObject(value.data) && "object" in value.data;
 }
 
 async function retrieveSubscription(subscriptionId: string): Promise<unknown> {
@@ -487,11 +509,17 @@ async function cancelStripeSubscription(subscriptionId: string, eventId: string)
   } catch {
     // 下の共通エラーにまとめ、StripeにWebhook再送を依頼する。
   }
-  console.error("Stripe cancellation after invoice failure failed", { eventId, errorKind: cancelError === "transport" ? "transport" : "api" });
+  console.error("Stripe cancellation after invoice failure failed", { eventId: maskedStripeId(eventId), errorKind: cancelError === "transport" ? "transport" : "api" });
   throw new StripeBillingError("失敗したStripe契約を停止できませんでした。");
 }
 
 export async function processStripeWebhook(event: StripeWebhookEvent): Promise<void> {
+  const config = stripeConfiguration();
+  const expectedLiveMode = config.mode === "live";
+  if (event.livemode !== expectedLiveMode) {
+    console.error("Stripe webhook mode mismatch", { configuredMode: config.mode, eventLiveMode: event.livemode });
+    throw new StripeBillingError("Stripe Webhookのモードがサーバー設定と一致しません。", 400);
+  }
   if (![
     "invoice.paid", "invoice.payment_failed",
     "customer.subscription.updated", "customer.subscription.deleted",
@@ -500,9 +528,12 @@ export async function processStripeWebhook(event: StripeWebhookEvent): Promise<v
     return;
   }
 
-  const config = stripeConfiguration();
   const object = event.data.object;
   if (!isObject(object)) throw new StripeBillingError("Stripeイベントの形式が正しくありません。");
+  if (object.livemode !== expectedLiveMode) {
+    console.error("Stripe webhook object mode mismatch", { configuredMode: config.mode, objectLiveMode: object.livemode === true });
+    throw new StripeBillingError("Stripe Webhookオブジェクトのモードがサーバー設定と一致しません。", 400);
+  }
 
   let customerId: string | null;
   let subscriptionId: string | null;
@@ -541,7 +572,7 @@ export async function processStripeWebhook(event: StripeWebhookEvent): Promise<v
     }
     if (event.type === "invoice.payment_failed") {
       const currentInvoice = await retrieveInvoice(invoiceId);
-      if (!isObject(currentInvoice) || stripeId(currentInvoice.customer) !== customerId) {
+      if (!isObject(currentInvoice) || currentInvoice.livemode !== expectedLiveMode || stripeId(currentInvoice.customer) !== customerId) {
         throw new StripeBillingError("Stripe請求状態を確認できませんでした。");
       }
       // 自動再試行との競合などで、古い失敗通知より先に同じ請求が成功していれば解約しない。
@@ -580,7 +611,7 @@ export async function processStripeWebhook(event: StripeWebhookEvent): Promise<v
       customerMatches,
       priceIdMatches,
     });
-    if (!isExpectedSubscription(subscription, customerId, userId, config.priceId)) {
+    if (!isExpectedSubscription(subscription, customerId, userId, config.priceId, config.mode)) {
       billingDiagnostic("Stripe billing event skipped", {
         ...invoiceFields,
         userIdResolved: true,
@@ -634,7 +665,7 @@ export async function processStripeWebhook(event: StripeWebhookEvent): Promise<v
     if (!isObject(subscriptionState)) throw new StripeBillingError("Stripe契約状態を確認できませんでした。");
     userId = object.metadata.supabase_user_id;
     priceIdMatches = subscriptionPriceId(subscriptionState) === config.priceId;
-    if (!isExpectedSubscription(subscriptionState, customerId, userId, config.priceId)
+    if (!isExpectedSubscription(subscriptionState, customerId, userId, config.priceId, config.mode)
         || subscriptionState.id !== subscriptionId) {
       billingDiagnostic("Stripe billing event skipped", {
         eventType: event.type,

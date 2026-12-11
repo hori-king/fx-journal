@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import test from "node:test";
-import { createProCheckout, createProCustomerPortalSession, handleStripeWebhook, stripeEventCanActivatePro, validateCheckoutReturnUrls, validateProPrice, verifyStripeSignature } from "../src/stripeBilling.js";
+import { createProCheckout, createProCustomerPortalSession, handleStripeWebhook, stripeEventCanActivatePro, stripeModeMatchesSecretKey, validateCheckoutReturnUrls, validatePortalConfiguration, validateProPrice, verifyStripeSignature } from "../src/stripeBilling.js";
+
+// Existing Stripe integration fixtures are Test Mode unless a test explicitly selects Live.
+process.env.STRIPE_MODE = "test";
 
 const monthlyPrice = {
   active: true,
@@ -43,15 +46,198 @@ test("Checkout return URL validation reports malformed, mismatched and insecure 
   );
 });
 
-test("Pro price accepts only active tax-inclusive JPY 580 monthly Price", () => {
-  assert.equal(validateProPrice(monthlyPrice), true);
-  assert.equal(validateProPrice({ ...monthlyPrice, unit_amount: 5800 }), false);
-  assert.equal(validateProPrice({ ...monthlyPrice, tax_behavior: "exclusive" }), false);
-  assert.equal(validateProPrice({ ...monthlyPrice, currency: "usd" }), false);
-  assert.equal(validateProPrice({ ...monthlyPrice, recurring: { interval: "year", interval_count: 1 } }), false);
-  assert.equal(validateProPrice({ ...monthlyPrice, livemode: true }), false);
-  assert.equal(validateProPrice({ ...monthlyPrice, recurring: { interval: "month", interval_count: 1, trial_period_days: 7 } }), false);
-  assert.equal(validateProPrice({ ...monthlyPrice, active: false }), false);
+test("Stripe mode requires a matching secret-key prefix and rejects cross-mode keys", () => {
+  assert.equal(stripeModeMatchesSecretKey("test", "sk_test_mock"), true);
+  assert.equal(stripeModeMatchesSecretKey("live", "sk_live_mock"), true);
+  assert.equal(stripeModeMatchesSecretKey("test", "sk_live_mock"), false);
+  assert.equal(stripeModeMatchesSecretKey("live", "sk_test_mock"), false);
+});
+
+test("Pro Price validation preserves billing rules and requires the selected mode", () => {
+  assert.equal(validateProPrice(monthlyPrice, "test"), true);
+  assert.equal(validateProPrice({ ...monthlyPrice, unit_amount: 5800 }, "test"), false);
+  assert.equal(validateProPrice({ ...monthlyPrice, tax_behavior: "exclusive" }, "test"), false);
+  assert.equal(validateProPrice({ ...monthlyPrice, currency: "usd" }, "test"), false);
+  assert.equal(validateProPrice({ ...monthlyPrice, recurring: { interval: "year", interval_count: 1 } }, "test"), false);
+  assert.equal(validateProPrice({ ...monthlyPrice, livemode: true }, "test"), false);
+  assert.equal(validateProPrice({ ...monthlyPrice, livemode: true }, "live"), true);
+  assert.equal(validateProPrice({ ...monthlyPrice, recurring: { interval: "month", interval_count: 1, trial_period_days: 7 } }, "test"), false);
+  assert.equal(validateProPrice({ ...monthlyPrice, active: false }, "test"), false);
+});
+
+test("Portal configuration requires active period-end cancellation and matching mode", () => {
+  const testPortal = { id: "bpc_test", active: true, livemode: false, features: { subscription_cancel: { enabled: true, mode: "at_period_end" } } };
+  assert.equal(validatePortalConfiguration(testPortal, "bpc_test", "test"), true);
+  assert.equal(validatePortalConfiguration({ ...testPortal, livemode: true }, "bpc_test", "test"), false);
+  assert.equal(validatePortalConfiguration({ ...testPortal, livemode: true }, "bpc_test", "live"), true);
+  assert.equal(validatePortalConfiguration({ ...testPortal, id: "bpc_other" }, "bpc_test", "test"), false);
+  assert.equal(validatePortalConfiguration({ ...testPortal, features: { subscription_cancel: { enabled: true, mode: "immediately" } } }, "bpc_test", "test"), false);
+});
+
+test("Stripe configuration fails closed for missing or invalid mode and cross-mode keys", async (t) => {
+  const names = ["STRIPE_MODE", "STRIPE_SECRET_KEY", "STRIPE_PRO_PRICE_ID", "STRIPE_WEBHOOK_SECRET", "STRIPE_SUCCESS_URL", "STRIPE_CANCEL_URL", "FRONTEND_ORIGIN"] as const;
+  const previous = new Map(names.map((name) => [name, process.env[name]]));
+  const originalFetch = globalThis.fetch;
+  t.after(() => {
+    for (const name of names) {
+      const value = previous.get(name);
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    globalThis.fetch = originalFetch;
+  });
+  process.env.STRIPE_SECRET_KEY = "sk_test_unit";
+  process.env.STRIPE_PRO_PRICE_ID = "price_test";
+  process.env.STRIPE_WEBHOOK_SECRET = "whsec_test";
+  process.env.STRIPE_SUCCESS_URL = "http://localhost:5173/";
+  process.env.STRIPE_CANCEL_URL = "http://localhost:5173/";
+  process.env.FRONTEND_ORIGIN = "http://localhost:5173";
+  let calls = 0;
+  globalThis.fetch = async () => { calls += 1; throw new Error("Stripe must not be called with invalid mode configuration"); };
+
+  delete process.env.STRIPE_MODE;
+  await assert.rejects(createProCheckout("auth-user-1"), /Stripe Modeの設定/);
+  process.env.STRIPE_MODE = "sandbox";
+  await assert.rejects(createProCheckout("auth-user-1"), /Stripe Modeの設定/);
+  process.env.STRIPE_MODE = "live";
+  await assert.rejects(createProCheckout("auth-user-1"), /選択モードと一致/);
+  process.env.STRIPE_MODE = "test";
+  process.env.STRIPE_SECRET_KEY = "sk_live_unit";
+  await assert.rejects(createProCheckout("auth-user-1"), /選択モードと一致/);
+  assert.equal(calls, 0);
+});
+
+test("Live Checkout succeeds with Live-only mocked Stripe objects", async (t) => {
+  const names = ["STRIPE_MODE", "STRIPE_SECRET_KEY", "STRIPE_PRO_PRICE_ID", "STRIPE_WEBHOOK_SECRET", "STRIPE_SUCCESS_URL", "STRIPE_CANCEL_URL", "FRONTEND_ORIGIN", "SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY"] as const;
+  const previous = new Map(names.map((name) => [name, process.env[name]]));
+  const originalFetch = globalThis.fetch;
+  t.after(() => {
+    for (const name of names) {
+      const value = previous.get(name);
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    globalThis.fetch = originalFetch;
+  });
+  process.env.STRIPE_MODE = "live";
+  process.env.STRIPE_SECRET_KEY = "sk_live_mock_only";
+  process.env.STRIPE_PRO_PRICE_ID = "price_live_configured";
+  process.env.STRIPE_WEBHOOK_SECRET = "whsec_live_endpoint_mock";
+  process.env.STRIPE_SUCCESS_URL = "https://fx-journal-phi.vercel.app/";
+  process.env.STRIPE_CANCEL_URL = "https://fx-journal-phi.vercel.app/";
+  process.env.FRONTEND_ORIGIN = "https://fx-journal-phi.vercel.app";
+  process.env.SUPABASE_URL = "https://example.supabase.co";
+  process.env.SUPABASE_SERVICE_ROLE_KEY = "test-service-role-secret";
+  const livePrice = { ...monthlyPrice, livemode: true };
+  let sessionMode: string | null = null;
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input));
+    if (url.origin === "https://api.stripe.com") {
+      assert.equal(new Headers(init?.headers).get("Authorization"), "Bearer sk_live_mock_only");
+    }
+    if (url.pathname === "/v1/prices/price_live_configured") return Response.json(livePrice);
+    if (url.pathname === "/rest/v1/rpc/reserve_pro_checkout") return Response.json([{ allowed: true, stripe_customer_id: null }]);
+    if (url.pathname === "/v1/customers" && init?.method === "POST") return Response.json({
+      id: "cus_live_mock", livemode: true, metadata: { supabase_user_id: "auth-user-1" },
+    });
+    if (url.pathname === "/rest/v1/rpc/set_pro_checkout_customer") return Response.json(true);
+    if (url.pathname === "/v1/subscriptions") return Response.json({ data: [], has_more: false });
+    if (url.pathname === "/v1/checkout/sessions") {
+      sessionMode = new URLSearchParams(String(init?.body)).get("mode");
+      return Response.json({ url: "https://checkout.stripe.com/c/pay/live_mock", livemode: true });
+    }
+    if (url.pathname === "/rest/v1/rpc/release_pro_checkout") return Response.json(true);
+    throw new Error(`Unexpected request ${url.pathname}`);
+  };
+
+  assert.equal(await createProCheckout("auth-user-1"), "https://checkout.stripe.com/c/pay/live_mock");
+  assert.equal(sessionMode, "subscription");
+});
+
+test("signed webhook with a different livemode is rejected before Stripe or database calls", async (t) => {
+  const names = ["STRIPE_MODE", "STRIPE_SECRET_KEY", "STRIPE_PRO_PRICE_ID", "STRIPE_WEBHOOK_SECRET", "STRIPE_SUCCESS_URL", "STRIPE_CANCEL_URL", "FRONTEND_ORIGIN"] as const;
+  const previous = new Map(names.map((name) => [name, process.env[name]]));
+  const originalFetch = globalThis.fetch;
+  const originalConsoleError = console.error;
+  const logged: unknown[][] = [];
+  t.after(() => {
+    for (const name of names) {
+      const value = previous.get(name);
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    globalThis.fetch = originalFetch;
+    console.error = originalConsoleError;
+  });
+  process.env.STRIPE_MODE = "test";
+  process.env.STRIPE_SECRET_KEY = "sk_test_mock";
+  process.env.STRIPE_PRO_PRICE_ID = "price_test";
+  process.env.STRIPE_WEBHOOK_SECRET = "whsec_mode_test";
+  process.env.STRIPE_SUCCESS_URL = "http://localhost:5173/";
+  process.env.STRIPE_CANCEL_URL = "http://localhost:5173/";
+  process.env.FRONTEND_ORIGIN = "http://localhost:5173";
+  let fetchCalls = 0;
+  globalThis.fetch = async () => { fetchCalls += 1; throw new Error("mode mismatch must not call external services"); };
+  console.error = (...args: unknown[]) => { logged.push(args); };
+
+  const now = Math.floor(Date.now() / 1000);
+  const event = { id: "evt_wrong_mode", type: "invoice.paid", created: now, livemode: true, data: { object: {} } };
+  const body = Buffer.from(JSON.stringify(event));
+  const signature = createHmac("sha256", "whsec_mode_test").update(`${now}.${body.toString("utf8")}`).digest("hex");
+  await assert.rejects(handleStripeWebhook(body, `t=${now},v1=${signature}`), /モードがサーバー設定と一致しません/);
+  assert.equal(fetchCalls, 0);
+  assert.deepEqual(logged, [["Stripe webhook mode mismatch", { configuredMode: "test", eventLiveMode: true }]]);
+});
+
+test("Live webhook with matching mode can update the subscription through the DB RPC", async (t) => {
+  const names = ["STRIPE_MODE", "STRIPE_SECRET_KEY", "STRIPE_PRO_PRICE_ID", "STRIPE_WEBHOOK_SECRET", "STRIPE_SUCCESS_URL", "STRIPE_CANCEL_URL", "FRONTEND_ORIGIN", "SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY"] as const;
+  const previous = new Map(names.map((name) => [name, process.env[name]]));
+  const originalFetch = globalThis.fetch;
+  t.after(() => {
+    for (const name of names) {
+      const value = previous.get(name);
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    globalThis.fetch = originalFetch;
+  });
+  process.env.STRIPE_MODE = "live";
+  process.env.STRIPE_SECRET_KEY = "sk_live_mock";
+  process.env.STRIPE_PRO_PRICE_ID = "price_live";
+  process.env.STRIPE_WEBHOOK_SECRET = "whsec_live_endpoint_mock";
+  process.env.STRIPE_SUCCESS_URL = "https://fx-journal-phi.vercel.app/";
+  process.env.STRIPE_CANCEL_URL = "https://fx-journal-phi.vercel.app/";
+  process.env.FRONTEND_ORIGIN = "https://fx-journal-phi.vercel.app";
+  process.env.SUPABASE_URL = "https://example.supabase.co";
+  process.env.SUPABASE_SERVICE_ROLE_KEY = "test-service-role-secret";
+  let rpcCalls = 0;
+  const now = Math.floor(Date.now() / 1000);
+  globalThis.fetch = async (input) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/v1/subscriptions/sub_live_mock") return Response.json({
+      id: "sub_live_mock", customer: "cus_live_mock", status: "active", livemode: true,
+      cancel_at_period_end: false, metadata: { supabase_user_id: "auth-user-1" },
+      items: { data: [{ price: { id: "price_live" }, current_period_end: now + 86_400 }] },
+    });
+    if (url.pathname.endsWith("/rpc/apply_stripe_billing_event")) {
+      rpcCalls += 1;
+      return Response.json("applied:1");
+    }
+    throw new Error(`Unexpected request ${url.pathname}`);
+  };
+  const event = {
+    id: "evt_live_mock", type: "customer.subscription.updated", created: now, livemode: true,
+    data: { object: {
+      id: "sub_live_mock", customer: "cus_live_mock", status: "active", livemode: true,
+      metadata: { supabase_user_id: "auth-user-1" },
+      items: { data: [{ price: { id: "price_live" }, current_period_end: now + 86_400 }] },
+    } },
+  };
+  const body = Buffer.from(JSON.stringify(event));
+  const signature = createHmac("sha256", "whsec_live_endpoint_mock").update(`${now}.${body.toString("utf8")}`).digest("hex");
+
+  await handleStripeWebhook(body, `t=${now},v1=${signature}`);
+  assert.equal(rpcCalls, 1);
 });
 
 test("only invoice.paid can activate Pro", () => {
@@ -136,6 +322,7 @@ test("paid invoice with paid_out_of_band false activates Pro through the atomic 
   const now = Math.floor(Date.now() / 1000);
   const subscription = {
     id: "sub_pro_1",
+    livemode: false,
     customer: "cus_test_1",
     status: "active",
     cancel_at_period_end: false,
@@ -157,8 +344,10 @@ test("paid invoice with paid_out_of_band false activates Pro through the atomic 
     id: "evt_invoice_paid_1",
     type: "invoice.paid",
     created: now,
+    livemode: false,
     data: { object: {
       id: "in_test_1",
+      livemode: false,
       customer: "cus_test_1",
       parent: { type: "subscription_details", subscription_details: { subscription: "sub_pro_1" } },
       status: "paid",
@@ -224,6 +413,7 @@ test("paid invoice with missing paid_out_of_band activates Pro after normal paym
   const now = Math.floor(Date.now() / 1000);
   const subscription = {
     id: "sub_pro_missing_flag",
+    livemode: false,
     customer: "cus_test_missing_flag",
     status: "active",
     cancel_at_period_end: false,
@@ -245,8 +435,10 @@ test("paid invoice with missing paid_out_of_band activates Pro after normal paym
     id: "evt_invoice_paid_missing_flag",
     type: "invoice.paid",
     created: now,
+    livemode: false,
     data: { object: {
       id: "in_missing_flag",
+      livemode: false,
       customer: "cus_test_missing_flag",
       parent: { type: "subscription_details", subscription_details: { subscription: "sub_pro_missing_flag" } },
       status: "paid",
@@ -308,12 +500,12 @@ test("Checkout uses only the backend Price and does not create a client-selected
     }
     if (url.pathname === "/v1/customers" && init?.method === "POST") {
       observed.set("customer", new URLSearchParams(String(init.body)));
-      return Response.json({ id: "cus_created", metadata: { supabase_user_id: "auth-user-1" } });
+      return Response.json({ id: "cus_created", livemode: false, metadata: { supabase_user_id: "auth-user-1" } });
     }
     if (url.pathname === "/v1/subscriptions") return Response.json({ data: [], has_more: false });
     if (url.pathname === "/v1/checkout/sessions") {
       observed.set("checkout", new URLSearchParams(String(init?.body)));
-      return Response.json({ url: "https://checkout.stripe.com/c/pay/session_test" });
+      return Response.json({ url: "https://checkout.stripe.com/c/pay/session_test", livemode: false });
     }
     throw new Error(`Unexpected Stripe request ${url.pathname}`);
   };
@@ -343,7 +535,7 @@ test("Checkout uses only the backend Price and does not create a client-selected
   assert.ok(stripeVersions.length > 0 && stripeVersions.every((version) => version === "2026-09-30.endive"));
 });
 
-test("Checkout API errors log only sanitized Stripe diagnostic fields and request ID", async (t) => {
+test("Checkout API errors omit free-form messages and identifiers from logs", async (t) => {
   const names = ["STRIPE_SECRET_KEY", "STRIPE_PRO_PRICE_ID", "STRIPE_WEBHOOK_SECRET", "STRIPE_SUCCESS_URL", "STRIPE_CANCEL_URL", "FRONTEND_ORIGIN", "SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY"] as const;
   const previous = new Map(names.map((name) => [name, process.env[name]]));
   const originalFetch = globalThis.fetch;
@@ -375,7 +567,7 @@ test("Checkout API errors log only sanitized Stripe diagnostic fields and reques
       return Response.json([{ allowed: true, stripe_customer_id: "cus_existing" }]);
     }
     if (url.pathname === "/v1/customers/cus_existing") {
-      return Response.json({ id: "cus_existing", metadata: { supabase_user_id: "auth-user-1" } });
+      return Response.json({ id: "cus_existing", livemode: false, metadata: { supabase_user_id: "auth-user-1" } });
     }
     if (url.pathname === "/v1/subscriptions") return Response.json({ data: [], has_more: false });
     if (url.pathname === "/v1/checkout/sessions" && init?.method === "POST") {
@@ -383,7 +575,7 @@ test("Checkout API errors log only sanitized Stripe diagnostic fields and reques
         type: "invalid_request_error",
         code: "url_invalid",
         param: "success_url",
-        message: "Invalid URL for customer@example.com cus_123 and card 4242 4242 4242 4242",
+        message: "Invalid URL for customer@example.com cus_123 sk_live_hidden whsec_secret Bearer eyJhbGciOiJIUzI1NiJ9.secret.signature card 4242 4242 4242 4242",
       } }, { status: 400, headers: { "request-id": "req_checkout_test_123" } });
     }
     if (url.pathname === "/rest/v1/rpc/release_pro_checkout") return Response.json(true);
@@ -394,16 +586,17 @@ test("Checkout API errors log only sanitized Stripe diagnostic fields and reques
   const details = logCalls.find(([message]) => message === "Stripe API request failed")?.[1];
   assert.deepEqual(details, {
     method: "POST",
-    path: "/checkout/sessions",
+    resource: "checkout_session",
     status: 400,
-    requestId: "req_checkout_test_123",
     type: "invalid_request_error",
     code: "url_invalid",
     param: "success_url",
-    message: "Invalid URL for [redacted-email] [redacted-id] and card [redacted-number]",
   });
   assert.equal(JSON.stringify(logCalls).includes("customer@example.com"), false);
   assert.equal(JSON.stringify(logCalls).includes("4242 4242 4242 4242"), false);
+  assert.equal(JSON.stringify(logCalls).includes("sk_live_hidden"), false);
+  assert.equal(JSON.stringify(logCalls).includes("whsec_secret"), false);
+  assert.equal(JSON.stringify(logCalls).includes("eyJhbGciOiJIUzI1NiJ9"), false);
   assert.equal(JSON.stringify(logCalls).includes("service-role-secret"), false);
   assert.equal(JSON.stringify(logCalls).includes("sk_test_unit"), false);
 });
@@ -434,8 +627,8 @@ test("invoice.paid marked out of band does not grant Pro", async (t) => {
 
   const now = Math.floor(Date.now() / 1000);
   const event = {
-    id: "evt_invoice_oob", type: "invoice.paid", created: now,
-    data: { object: { id: "in_oob", customer: "cus_test_1", subscription: "sub_test_1", paid_out_of_band: true } },
+    id: "evt_invoice_oob", type: "invoice.paid", created: now, livemode: false,
+    data: { object: { id: "in_oob", livemode: false, customer: "cus_test_1", subscription: "sub_test_1", paid_out_of_band: true } },
   };
   const body = Buffer.from(JSON.stringify(event));
   const signature = createHmac("sha256", "whsec_unit_secret").update(`${now}.${body.toString("utf8")}`).digest("hex");
@@ -472,10 +665,10 @@ test("failed renewal cancels Stripe immediately before recording the Free transi
   let rpcBody: Record<string, unknown> | null = null;
   globalThis.fetch = async (input, init) => {
     const url = new URL(String(input));
-    if (url.pathname === "/v1/invoices/in_failed") return Response.json({ id: "in_failed", customer: "cus_test_1", status: "open" });
+    if (url.pathname === "/v1/invoices/in_failed") return Response.json({ id: "in_failed", customer: "cus_test_1", status: "open", livemode: false });
     if (url.pathname === "/v1/subscriptions/sub_failed" && init?.method === "GET") {
       return Response.json({
-        id: "sub_failed", customer: "cus_test_1", status: "past_due", cancel_at_period_end: false,
+        id: "sub_failed", customer: "cus_test_1", status: "past_due", livemode: false, cancel_at_period_end: false,
         metadata: { supabase_user_id: "user-uuid-1" },
         items: { data: [{ price: { id: "price_pro_test" }, current_period_end: 1_800_086_400 }] },
       });
@@ -494,8 +687,8 @@ test("failed renewal cancels Stripe immediately before recording the Free transi
 
   const now = Math.floor(Date.now() / 1000);
   const event = {
-    id: "evt_failed_1", type: "invoice.payment_failed", created: now,
-    data: { object: { id: "in_failed", customer: "cus_test_1", subscription: "sub_failed" } },
+    id: "evt_failed_1", type: "invoice.payment_failed", created: now, livemode: false,
+    data: { object: { id: "in_failed", livemode: false, customer: "cus_test_1", subscription: "sub_failed" } },
   };
   const body = Buffer.from(JSON.stringify(event));
   const signature = createHmac("sha256", "whsec_unit_secret").update(`${now}.${body.toString("utf8")}`).digest("hex");
@@ -538,9 +731,9 @@ test("Pro portal session uses only the authenticated user's saved Stripe custome
       return Response.json([{ plan: "pro", stripe_customer_id: "cus_saved_for_user", stripe_subscription_id: "sub_saved_for_user", pro_ends_at: new Date((now + 86_400) * 1000).toISOString() }]);
     }
     if (url.origin === "https://api.stripe.com") seenStripeVersions.push(new Headers(init?.headers).get("Stripe-Version") ?? "");
-    if (url.pathname === "/v1/customers/cus_saved_for_user") return Response.json({ id: "cus_saved_for_user", metadata: { supabase_user_id: "auth-user-1" } });
+    if (url.pathname === "/v1/customers/cus_saved_for_user") return Response.json({ id: "cus_saved_for_user", livemode: false, metadata: { supabase_user_id: "auth-user-1" } });
     if (url.pathname === "/v1/subscriptions/sub_saved_for_user") return Response.json({
-      id: "sub_saved_for_user", customer: "cus_saved_for_user", status: "active", cancel_at_period_end: true,
+      id: "sub_saved_for_user", customer: "cus_saved_for_user", status: "active", livemode: false, cancel_at_period_end: true,
       metadata: { supabase_user_id: "auth-user-1" },
       items: { data: [{ price: { id: "price_pro_test" }, current_period_end: now + 86_400 }] },
     });
@@ -551,7 +744,7 @@ test("Pro portal session uses only the authenticated user's saved Stripe custome
     if (url.pathname === "/v1/billing_portal/sessions") {
       assert.equal(init?.method, "POST");
       seenPortalFields.push(new URLSearchParams(String(init?.body)));
-      return Response.json({ url: "https://billing.stripe.com/p/session/portal_test" });
+      return Response.json({ url: "https://billing.stripe.com/p/session/portal_test", livemode: false });
     }
     throw new Error(`Unexpected request ${url.pathname}`);
   };
@@ -602,9 +795,9 @@ test("Free users and portal configurations allowing immediate cancellation are r
   globalThis.fetch = async (input) => {
     const url = new URL(String(input));
     if (url.pathname === "/rest/v1/subscriptions") return Response.json([{ plan: "pro", stripe_customer_id: "cus_saved_for_user", stripe_subscription_id: "sub_saved_for_user", pro_ends_at: new Date((now + 86_400) * 1000).toISOString() }]);
-    if (url.pathname === "/v1/customers/cus_saved_for_user") return Response.json({ id: "cus_saved_for_user", metadata: { supabase_user_id: "auth-user-1" } });
+    if (url.pathname === "/v1/customers/cus_saved_for_user") return Response.json({ id: "cus_saved_for_user", livemode: false, metadata: { supabase_user_id: "auth-user-1" } });
     if (url.pathname === "/v1/subscriptions/sub_saved_for_user") return Response.json({
-      id: "sub_saved_for_user", customer: "cus_saved_for_user", status: "active",
+      id: "sub_saved_for_user", customer: "cus_saved_for_user", status: "active", livemode: false,
       metadata: { supabase_user_id: "auth-user-1" }, items: { data: [{ price: { id: "price_pro_test" }, current_period_end: now + 86_400 }] },
     });
     if (url.pathname === "/v1/billing_portal/configurations/bpc_periodEnd123") return Response.json({
@@ -679,7 +872,7 @@ test("subscription.updated reads the current Stripe state instead of a stale web
   globalThis.fetch = async (input, init) => {
     const url = new URL(String(input));
     if (url.pathname === "/v1/subscriptions/sub_current") return Response.json({
-      id: "sub_current", customer: "cus_current", status: "active", cancel_at_period_end: true,
+      id: "sub_current", customer: "cus_current", status: "active", livemode: false, cancel_at_period_end: true,
       metadata: { supabase_user_id: "user-uuid-1" },
       items: { data: [{ price: { id: "price_pro_test" }, current_period_end: now + 86_400 }] },
     });
@@ -690,9 +883,9 @@ test("subscription.updated reads the current Stripe state instead of a stale web
     throw new Error(`Unexpected request ${url.pathname}`);
   };
   const event = {
-    id: "evt_subscription_update_current", type: "customer.subscription.updated", created: now,
+    id: "evt_subscription_update_current", type: "customer.subscription.updated", created: now, livemode: false,
     data: { object: {
-      id: "sub_current", customer: "cus_current", status: "active", cancel_at_period_end: false,
+      id: "sub_current", customer: "cus_current", status: "active", livemode: false, cancel_at_period_end: false,
       metadata: { supabase_user_id: "user-uuid-1" },
       items: { data: [{ price: { id: "price_pro_test" }, current_period_end: now + 43_200 }] },
     } },
